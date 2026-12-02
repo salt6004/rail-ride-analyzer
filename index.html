@@ -34,6 +34,10 @@
 <main>
 <!-- 計測 -->
 <section id="tab-live" class="tab active">
+  <div class="card pcnote hide" id="pcNote"><div class="help"><b>パソコンで開いています。</b>パソコンには GPS と動きのセンサーが無いので、計測はスマホで行います。<br>
+    スマホの「履歴」→「すべて書き出す」（または各記録の「JSON」）で保存したファイルを、この画面に<b>ドラッグ＆ドロップ</b>するか「履歴」→「JSON を読み込む」で読み込むと、大きな画面でグラフ・区間を見られます。
+    グラフでは <span class="kbd">←</span><span class="kbd">→</span> で時点を動かし、<span class="kbd">Esc</span> で消せます。</div>
+    <div class="actions" style="margin-bottom:0"><button id="pcImport" class="primary">JSON を読み込む</button><button id="pcHist">履歴を見る</button></div></div>
   <div class="card speed">
     <div class="ttl">現在の速度</div>
     <div class="spdrow"><span id="spd" class="spd">--.-</span><span class="unit">km/h</span></div>
@@ -64,7 +68,7 @@
 
 <!-- グラフ -->
 <section id="tab-graph" class="tab">
-  <div class="card">
+  <div class="card wide gctl">
     <div class="ghead"><div id="gTitle" class="gtitle">記録を選んでください</div>
       <div class="seg" id="xMode"><button data-x="t" class="on">時間</button><button data-x="d">距離</button></div></div>
     <div class="range"><span class="sub">表示範囲</span><input type="range" id="r0" min="0" max="1000" value="0" aria-label="表示範囲の始め"><input type="range" id="r1" min="0" max="1000" value="1000" aria-label="表示範囲の終わり"><button id="rAll" class="small">全体</button></div>
@@ -78,8 +82,8 @@
   <div class="card"><div class="ct">乗り心地 m/s²（ISO 2631 の補正加速度・3 秒平均） <span class="lg"><i style="--c:var(--c1)"></i><span id="cCLg">総合</span></span></div><canvas class="chart" id="cC"></canvas><div class="sub">0.315 未満＝快適、〜0.63＝少し不快、〜1.0＝やや不快、〜1.6＝不快、〜2.5＝かなり不快（ISO 2631-1 の目安。規格では範囲が少し重なる）</div></div>
   <div class="card"><div class="ct">曲線半径 m（3000 m 以上は省略） <span class="lg"><i style="--c:var(--c5)"></i>ジャイロ <i style="--c:var(--c3)"></i>GPS</span></div><canvas class="chart" id="cR"></canvas></div>
   <div class="card"><div class="ct">揺れの周波数（表示範囲） <span class="lg"><i style="--c:var(--c6)"></i>上下 <i style="--c:var(--c5)"></i>左右</span></div><canvas class="chart" id="cF"></canvas><div class="sub" id="fNote"></div></div>
-  <div class="card"><div class="ct">走行軌跡</div><canvas id="cMap" class="map"></canvas></div>
-  <div class="card stats" id="gStats"></div>
+  <div class="card wide"><div class="ct">走行軌跡</div><canvas id="cMap" class="map"></canvas></div>
+  <div class="card stats wide" id="gStats"></div>
 </section>
 
 <!-- 区間 -->
@@ -87,9 +91,9 @@
 
 <!-- 履歴 -->
 <section id="tab-hist" class="tab">
-  <div class="actions"><button id="btnImport">JSON を読み込む</button><input type="file" id="fileImport" accept=".json,application/json" hidden></div>
+  <div class="actions"><button id="btnImport">JSON を読み込む</button><button id="btnExportAll">すべて書き出す</button><input type="file" id="fileImport" accept=".json,application/json" multiple hidden></div>
   <div id="histList"></div>
-  <p class="sub center">記録はこの端末のブラウザの中だけに保存されます（サーバーには送りません）。</p>
+  <p class="sub center">記録はこの端末のブラウザの中だけに保存されます（サーバーには送りません）。パソコンで見るときは「すべて書き出す」で保存したファイルをパソコンで読み込んでください（ドラッグ＆ドロップでも読み込めます）。</p>
 </section>
 
 <!-- 設定 -->
@@ -137,6 +141,7 @@
 </main>
 
 <nav id="nav">
+  <div class="navlogo"><span class="logo"><svg class="i" width="1em" height="1em" aria-hidden="true"><use href="#i-sec"/></svg></span>乗車アナライザー</div>
   <button data-tab="live" class="on"><svg class="i" width="1em" height="1em" aria-hidden="true"><use href="#i-live"/></svg>計測</button>
   <button data-tab="graph"><svg class="i" width="1em" height="1em" aria-hidden="true"><use href="#i-graph"/></svg>グラフ</button>
   <button data-tab="sec"><svg class="i" width="1em" height="1em" aria-hidden="true"><use href="#i-sec"/></svg>区間</button>
@@ -144,6 +149,7 @@
   <button data-tab="set"><svg class="i" width="1em" height="1em" aria-hidden="true"><use href="#i-set"/></svg>設定</button>
 </nav>
 <div id="toast"></div>
+<div id="drop"><div>ここに JSON ファイルを離すと読み込みます</div></div>
 <script src="core.js"></script>
 <script src="app.js"></script>
 </body>

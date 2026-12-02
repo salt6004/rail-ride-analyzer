@@ -726,6 +726,15 @@ function drawMap() {
   ctx.textAlign = 'right'; ctx.fillText(bar >= 1000 ? bar / 1000 + ' km' : bar + ' m', w - 10, h - 12);
 }
 
+// マウスを乗せたとき（パソコン）。描き直しは 1 フレームに 1 回
+function chartHover(ev) {
+  const cv = ev.currentTarget, m = cv._map;
+  if (!m || !V.A) return;
+  const px = ev.clientX - cv.getBoundingClientRect().left;
+  if (px < m.L || px > m.L + m.pw) return;
+  V.cursor = m.x0 + (px - m.L) / m.pw * (m.x1 - m.x0);
+  renderGraphSoon();
+}
 function chartTap(ev) {
   const cv = ev.currentTarget, m = cv._map;
   if (!m || !V.A) return;
@@ -834,17 +843,66 @@ async function shareOrDownload(name, blob) {
   a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
 }
-async function importFile(file) {
+// 1 件の記録・「すべて書き出す」のまとめファイルのどちらも読み込める。複数ファイルも可
+async function importFiles(files) {
+  let ok = 0, ng = 0, skip = 0, live = 0, last = null, why = '';
+  for (const file of files) {
+    let obj;
+    try { obj = JSON.parse(await file.text()); } catch (e) { ng++; continue; }
+    const list = obj && obj.type === 'rra-bundle' && Array.isArray(obj.sessions) ? obj.sessions : [obj];
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i]; list[i] = null;
+      const r = await importSession(s, list.length > 1 || files.length > 1);
+      if (r === 'ok') { ok++; last = s.id; } else if (r === 'skip') skip++; else if (r === 'live') live++; else { ng++; why = r; }
+    }
+  }
+  if (!ok && !skip && !live) { toast('読み込めませんでした' + (why && why !== 'ng' ? '：' + why : '（JSON の形式が違います）'), 5000); return; }
+  toast(`${ok} 件読み込みました` + (skip ? `（同じ記録 ${skip} 件は飛ばしました）` : '') + (live ? `（計測中の記録 ${live} 件は飛ばしました）` : '') + (ng ? `・${ng} 件は読み込めませんでした` : ''), 5000);
+  renderHist();
+  if (ok === 1 && last) { await openSession(last); showTab('graph'); }
+}
+async function importSession(s, many) {
   try {
-    const s = JSON.parse(await file.text());
     if (!s || !s.start || !Array.isArray(s.gps)) throw new Error('形式が違います');
     s.id = s.id || 'S' + s.start; s.m = s.m || [];
     s.vz = (s.vz || []).filter(b => b && b.b && b.z).map(b => ({ b: Int32Array.from(b.b), z: Int16Array.from(b.z) }));
-    if (await DB.get(s.id) && !confirm('同じ記録がすでにあります。上書きしますか？')) return; s.marks = s.marks || []; s.status = 'done';
+    if (R.rec && R.sess && R.sess.id === s.id) return 'live';
+    if (await DB.get(s.id) && (many || !confirm('同じ記録がすでにあります。上書きしますか？'))) return 'skip';
+    s.marks = s.marks || []; s.status = 'done';
     if (!s.sum) { const A = C.analyze(s, settings); s.sum = { dist: A.stats.dist, vmax: A.stats.vmax }; }
-    await DB.put(s); toast('読み込みました'); renderHist();
-  } catch (e) { toast('読み込めませんでした：' + e.message, 5000); }
+    await DB.put(s); return 'ok';
+  } catch (e) { return (e && e.message) || 'ng'; }
 }
+let allReady = null;
+async function exportAll() {
+  const btn = $('#btnExportAll');
+  if (allReady) { const r = allReady; allReady = null; btn.textContent = 'すべて書き出す'; await shareOrDownload(r.name, r.blob); return; }
+  const all = await DB.list(), liveId = R.rec && R.sess ? R.sess.id : null;
+  const list = all.filter(m => m.id !== liveId);
+  if (!list.length) { toast(liveId ? '計測中の記録しかありません（止めてから書き出してください）' : '書き出す記録がありません'); return; }
+  btn.textContent = '準備中…';
+  // 1 件ずつ文字列にして Blob の部品にする（全件を一度にメモリに載せない）
+  const parts = [`{"type":"rra-bundle","app":"${APP_VERSION}","sessions":[`];
+  let n = 0;
+  for (const m of list) {
+    const s = await DB.get(m.id); if (!s) continue;
+    if (n) parts.push(',');
+    parts.push(new Blob([JSON.stringify(s, jsonReplacer)])); n++;
+  }
+  parts.push(']}');
+  const blob = new Blob(parts, { type: 'application/json' });
+  const d = new Date(), p = x => String(x).padStart(2, '0');
+  const name = `乗車記録_全${n}件_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}.json`;
+  const note = liveId ? '（計測中の記録は含みません）' : '';
+  if (navigator.canShare && navigator.canShare({ files: [new File([blob], name, { type: blob.type })] })) {
+    // iPhone は「押してすぐ」でないと共有画面が出ないので、準備してからもう一度押してもらう
+    allReady = { name, blob }; btn.textContent = `${n} 件を送る`; toast('準備できました。もう一度押すと共有します' + note, 5000);
+  } else { btn.textContent = 'すべて書き出す'; if (note) toast(note); await shareOrDownload(name, blob); }
+}
+
+// パソコン（マウス操作・センサー無し）の判定
+const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const IS_PC = !IS_MOBILE && matchMedia('(any-hover: hover)').matches;
 
 // ---------- 共通 ----------
 let toastTimer;
@@ -892,7 +950,37 @@ async function init() {
   $('#rAll').onclick = () => { $('#r0').value = 0; $('#r1').value = 1000; onRange(); };
   $$('canvas.chart').forEach(cv => { if (cv.id !== 'cF') cv.addEventListener('click', chartTap); });
   $('#btnImport').onclick = () => $('#fileImport').click();
-  $('#fileImport').onchange = e => { if (e.target.files[0]) importFile(e.target.files[0]); e.target.value = ''; };
+  $('#fileImport').onchange = e => { if (e.target.files.length) importFiles([...e.target.files]); e.target.value = ''; };
+  $('#btnExportAll').onclick = () => exportAll().catch(e => toast('書き出せませんでした：' + (e && e.message || e), 5000));
+  // ドラッグ＆ドロップで読み込み（主にパソコン）
+  let dragN = 0;
+  const hasFiles = e => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+  window.addEventListener('dragenter', e => { if (!hasFiles(e)) return; e.preventDefault(); dragN++; $('#drop').classList.add('show'); });
+  window.addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
+  window.addEventListener('dragleave', e => { if (!hasFiles(e)) return; if (--dragN <= 0) { dragN = 0; $('#drop').classList.remove('show'); } });
+  window.addEventListener('drop', e => {
+    if (!hasFiles(e)) return; e.preventDefault(); dragN = 0; $('#drop').classList.remove('show');
+    const fs = [...e.dataTransfer.files].filter(f => /\.json$/i.test(f.name) || f.type === 'application/json');
+    if (fs.length) importFiles(fs); else toast('JSON ファイルを入れてください（CSV は読み込めません）', 5000);
+  });
+  // パソコン：案内を出す・マウスを乗せた時点の値を表示・キーで時点を動かす
+  if (IS_PC) $('#pcNote').classList.remove('hide');
+  const setHdr = () => document.documentElement.style.setProperty('--hdr', $('#top').offsetHeight + 'px'); setHdr(); window.addEventListener('resize', setHdr);
+  $('#pcImport').onclick = () => $('#fileImport').click();
+  $('#pcHist').onclick = () => showTab('hist');
+  $$('canvas.chart').forEach(cv => { if (cv.id !== 'cF') cv.addEventListener('pointermove', e => { if (e.pointerType === 'mouse' && e.buttons === 0) chartHover(e); }); });
+  {
+    document.addEventListener('keydown', e => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (!$('#tab-graph').classList.contains('active') || !V.A || /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
+      if (e.key === 'Escape') { V.cursor = null; renderGraphSoon(); return; }
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const m = $('#cV')._map; if (!m) return;
+      const span = m.x1 - m.x0, step = span * (e.shiftKey ? 0.05 : 0.005) * (e.key === 'ArrowLeft' ? -1 : 1);
+      V.cursor = Math.max(m.x0, Math.min(m.x1, (V.cursor == null ? m.x0 + span / 2 : V.cursor) + step));
+      e.preventDefault(); renderGraphSoon();
+    });
+  }
   bindSettings();
   window.addEventListener('resize', () => { if ($('#tab-graph').classList.contains('active')) renderGraphSoon(); });
   setInterval(() => { if ($('#tab-live').classList.contains('active')) renderLive(); }, 200);
@@ -902,5 +990,5 @@ async function init() {
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
   $('#ver').textContent = 'v' + APP_VERSION;
 }
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 init();
