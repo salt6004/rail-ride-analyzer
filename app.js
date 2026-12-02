@@ -64,6 +64,7 @@ const R = {
   bin: null, lastMT: 0, mHz: 0, mCnt: 0, mCntT: 0, hasLin: false, motionOK: false,
   hBuf: [], gpsBuf: [], crsBuf: [], lastFix: null, lastGoodT: 0, stopSince: 0, vG: NaN, vInt: NaN, vEst: false, aG: NaN, omega: NaN,
   dist: 0, vmax: 0, amax: NaN, dmax: NaN, lon: 0, lat: 0, vib: NaN, ax: null,
+  jerk: NaN, lonPrev: NaN, fPrev: null, srcPrev: '', jHold: 0, yaw: NaN, gy: null, gyroSel: -1, hasGyro: false, wk: null, fx: null, fy: null, binHz: 10, cw2: NaN, aw: NaN, jmax: NaN, vzBlk: null,
   est: new C.AxisEst(0.995), hist: [], histT: 0, ball: [], lastBinT: 0, timer: null, saveTimer: null,
 };
 
@@ -72,6 +73,7 @@ function resetLive() {
     igLP: null, igSlow: null, gRef: null, poseOff: 0, resets: 0, vertLP: null, bin: null, lastMT: 0, hasLin: false,
     hBuf: [], gpsBuf: [], crsBuf: [], lastFix: null, lastGoodT: 0, stopSince: 0, vG: NaN, vInt: NaN, vEst: false, aG: NaN, omega: NaN,
     dist: 0, vmax: 0, amax: NaN, dmax: NaN, lon: 0, lat: 0, vib: NaN, ax: null, hist: [], histT: 0, ball: [], lastBinT: 0,
+    jerk: NaN, lonPrev: NaN, fPrev: null, srcPrev: '', jHold: 0, yaw: NaN, gy: null, gyroSel: -1, hasGyro: false, wk: null, fx: null, fy: null, binHz: 10, cw2: NaN, aw: NaN, jmax: NaN, vzBlk: null,
   });
   R.est = new C.AxisEst(0.995);
 }
@@ -96,10 +98,21 @@ function onMotion(e) {
   const vert = C.dot(G, gH);
   R.vertLP = C.lp(R.vertLP, vert, dt, 0.5);
   const dv = vert - R.vertLP;
-  if (!R.bin) R.bin = { t0: now, n: 0, a: [0, 0, 0], ig: [0, 0, 0], v2: 0, nl: 0 };
+  if (!R.bin) R.bin = { t0: now, n: 0, a: [0, 0, 0], ig: [0, 0, 0], v2: 0, nl: 0, z: [], tz0: now, tz1: now, w: [0, 0, 0], w2: [0, 0, 0], nw: 0, wk2: 0, nk: 0 };
   const b = R.bin;
   b.n++; b.ig = C.add(b.ig, G); b.v2 += dv * dv;
   if (lin) { b.a = C.add(b.a, lin); b.nl++; }
+  // 生の上下加速度（乗り心地・周波数分析用）
+  b.z.push(Math.max(-32767, Math.min(32767, Math.round(dv * 1000)))); b.tz1 = now;
+  // 乗り心地（上下 Wk）。サンプリングの速さが分かってからフィルタを作る
+  if (R.mHz > 10 && (!R.wk || Math.abs(R.wk.fs - R.mHz) / R.wk.fs > 0.2)) R.wk = C.isoFilter('k', Math.round(R.mHz));
+  if (R.wk) { const y = R.wk(dv); b.wk2 += y * y; b.nk++; }
+  // ジャイロ（rotationRate：alpha=z 軸・beta=x 軸・gamma=y 軸まわり °/s）
+  const rr = e.rotationRate;
+  // 仕様は alpha=z・beta=x・gamma=y 軸まわりだが iOS は違うことがあるので、もう 1 通り（alpha=x・beta=y・gamma=z）も持ち GPS とよく合う方を使う
+  if (rr && Number.isFinite(rr.alpha) && Number.isFinite(rr.beta) && Number.isFinite(rr.gamma)) {
+    b.w = C.add(b.w, [rr.beta, rr.gamma, rr.alpha]); b.w2 = C.add(b.w2, [rr.alpha, rr.beta, rr.gamma]); b.nw++;
+  }
   if (now - b.t0 >= 100) { flushBin(now); R.bin = null; }
 }
 
@@ -117,7 +130,7 @@ function flushBin(now) {
   if (!R.gRef) R.gRef = gS;
   if (C.dot(gS, R.gRef) < Math.cos(25 * C.D2R)) {
     R.poseOff += dt;
-    if (R.poseOff > 2) { R.gRef = gS; R.est.reset(); R.poseOff = 0; R.resets++; R.hBuf = []; toast('スマホの向きが変わったので前後の向きを推定し直します'); }
+    if (R.poseOff > 2) { R.gRef = gS; R.est.reset(); R.poseOff = 0; R.resets++; R.hBuf = []; R.fx = null; if (R.gy) R.gy.forEach(g => { g.bias = 0; g.buf = []; }); toast('スマホの向きが変わったので前後の向きを推定し直します'); }
   } else {
     R.poseOff = 0;
     // 基準の重力方向は停車中（車体が水平）だけ少しずつ合わせる。走行中に合わせるとカーブの傾きを覚えてしまう
@@ -131,9 +144,39 @@ function flushBin(now) {
   const ax = R.est.solve(gH, R.gRef, settings);
   R.ax = ax;
   const lon = C.dot(hT, ax.f), lat = C.dot(hF, ax.l0);
+  // 前後の向きが決まり直した（反転など）ときは、なめらかにつながず切り替える（ジャークに偽の山が出ないように）
+  if (R.fPrev && (C.dot(ax.f, R.fPrev) < 0.9 || ax.src !== R.srcPrev)) { R.lon = lon; R.lonPrev = NaN; R.jerk = NaN; R.jHold = t + 2000; R.fx = null; }
+  R.fPrev = ax.f; R.srcPrev = ax.src;
   R.lon = C.lp(R.lon, lon, dt, 0.5);
   R.lat = C.lp(R.lat, lat, dt, 0.5);
   R.vib = C.lp(R.vib, vr, dt, 1.0);
+  // ジャーク（前後加速度の変わる速さ）
+  if (Number.isFinite(R.lonPrev) && ax.signed) R.jerk = C.lp(R.jerk, (R.lon - R.lonPrev) / dt, dt, 0.5); else if (!ax.signed) R.jerk = NaN;
+  R.lonPrev = R.lon;
+  if (R.rec && ax.signed && t > R.jHold && curSpeed() > 1 && Number.isFinite(R.jerk) && !(Math.abs(R.jerk) <= R.jmax)) R.jmax = Math.abs(R.jerk);
+  // ジャイロの鉛直軸まわりの回転（2 通りの軸の対応。停車中にゼロ点を合わせる）
+  let yawRaw = null;
+  if (b.nw) {
+    R.hasGyro = true;
+    yawRaw = [C.dot(C.mul(b.w, 1 / b.nw), gH), C.dot(C.mul(b.w2, 1 / b.nw), gH)];
+    if (!R.gy) R.gy = [0, 1].map(() => ({ bias: 0, y: NaN, buf: [], sxy: 0, sxx: 0, syy: 0, n: 0, sg: 1 }));
+    const stopped = R.stopSince && t - R.stopSince > 3000 && R.lastGoodT && t - R.lastGoodT < 3000;
+    R.gy.forEach((g, k) => {
+      if (stopped) g.bias = C.lp(g.bias, yawRaw[k], dt, 10);
+      g.y = C.lp(g.y, yawRaw[k] - g.bias, dt, 0.5);
+      g.buf.push({ t, y: yawRaw[k] - g.bias });
+      while (g.buf.length && t - g.buf[0].t > 6000) g.buf.shift();
+    });
+    R.yaw = R.gyroSel >= 0 ? R.gy[R.gyroSel].y * R.gy[R.gyroSel].sg : NaN;
+  }
+  // 乗り心地（ISO 2631-1）：前後・左右は Wd、上下は Wk。3 秒くらいの平均
+  R.binHz = C.lp(R.binHz, 1 / Math.max(0.02, dt), dt, 5);
+  if (!R.fx || Math.abs(R.fx.fs - R.binHz) / R.fx.fs > 0.15) {
+    const f = Math.max(5, Math.round(R.binHz * 10) / 10); R.fx = C.isoFilter('d', f); R.fy = C.isoFilter('d', f);
+  }
+  const hx = R.fx(lon), hy = R.fy(lat);
+  const c2 = hx * hx + hy * hy + (b.nk ? b.wk2 / b.nk : 0);
+  if (Number.isFinite(c2)) { R.cw2 = C.lp(R.cw2, c2, dt, 3); R.aw = Math.sqrt(R.cw2); }
   // GPS が途切れたらセンサーで速度を推定（トンネル・地下）
   // vInt は最後の GPS 速度からいつも積分しておき、GPS が途切れたときだけ表示に使う
   const stale = !R.lastGoodT || t - R.lastGoodT > 4000;
@@ -147,7 +190,14 @@ function flushBin(now) {
       if (!(R.lon <= R.amax)) R.amax = R.lon;
       if (!(-R.lon <= R.dmax)) R.dmax = -R.lon;
     }
-    R.sess.m.push([t - R.sess.start, a ? r3(a[0]) : null, a ? r3(a[1]) : null, a ? r3(a[2]) : null, r3(ig[0]), r3(ig[1]), r3(ig[2]), r3(vr)]);
+    R.sess.m.push([t - R.sess.start, a ? r3(a[0]) : null, a ? r3(a[1]) : null, a ? r3(a[2]) : null, r3(ig[0]), r3(ig[1]), r3(ig[2]), r3(vr),
+      yawRaw ? Math.round(yawRaw[0] * 100) / 100 : null, yawRaw ? Math.round(yawRaw[1] * 100) / 100 : null]);
+    if (b.z.length) {
+      if (!R.vzBlk) R.vzBlk = { b: [], z: [] };
+      R.vzBlk.b.push(b.tz0 - R.sess.start, b.tz1 - R.sess.start, b.z.length);
+      for (const x of b.z) R.vzBlk.z.push(x);
+      if (R.vzBlk.b.length >= 1800) sealVz();
+    }
   }
   R.ball.push([R.lon, R.lat]); if (R.ball.length > 50) R.ball.shift();
   if (t - R.histT >= 250) {
@@ -156,6 +206,15 @@ function flushBin(now) {
     while (R.hist.length && t - R.hist[0].t > 120000) R.hist.shift();
   }
 }
+
+// 上下の生の値は約 1 分ごとに型付き配列へまとめる（保存を軽くするため）
+function sealVz() {
+  if (!R.vzBlk || !R.vzBlk.b.length || !R.sess) return;
+  R.sess.vz.push({ b: Int32Array.from(R.vzBlk.b), z: Int16Array.from(R.vzBlk.z) });
+  R.vzBlk = null;
+}
+// JSON に書き出すときは型付き配列を普通の配列にする
+const jsonReplacer = (k, v) => ArrayBuffer.isView(v) ? Array.from(v) : v;
 
 function curSpeed() {
   if (R.lastGoodT && Date.now() - R.lastGoodT <= 4000 && Number.isFinite(R.vG)) return R.vG;
@@ -217,6 +276,18 @@ function onPos(p) {
   while (R.crsBuf.length && t - R.crsBuf[0].t > 6000) R.crsBuf.shift();
   R.omega = R.crsBuf.length >= 3 && t - R.crsBuf[0].t >= 2000 ? C.slope(R.crsBuf.map(o => o.t / 1000), R.crsBuf.map(o => o.u)) : NaN;
   if (hm && Number.isFinite(R.omega) && v > 5) R.est.addLat(v * R.omega * C.D2R, hm, hmF);
+  // ジャイロ：2 通りの軸の対応のうち GPS の方位の変化とよく合う方を使う（右回り＝＋に符号もそろえる）
+  if (R.gy && Number.isFinite(R.omega) && v > 5) {
+    let best = -1, bestR = 0;
+    R.gy.forEach((g, k) => {
+      const ys = g.buf.filter(o => o.t >= t - 4000);
+      if (ys.length >= 10) { const ym = ys.reduce((a, o) => a + o.y, 0) / ys.length; g.sxy += ym * R.omega; g.sxx += ym * ym; g.syy += R.omega * R.omega; g.n++; }
+      const r = g.sxx > 0 && g.syy > 0 ? g.sxy / Math.sqrt(g.sxx * g.syy) : 0, gain = g.sxx > 0 ? Math.abs(g.sxy / g.sxx) : 0;
+      g.sg = g.sxy < 0 ? -1 : 1;
+      if (g.n >= 10 && g.syy >= 10 && Math.abs(r) > 0.3 && gain > 0.7 && gain < 1.4 && Math.abs(r) > bestR) { best = k; bestR = Math.abs(r); }
+    });
+    R.gyroSel = best;
+  }
 }
 
 function onPosErr(e) {
@@ -243,7 +314,7 @@ async function start() {
   if (!window.isSecureContext) toast('https で開いていないためセンサーが使えない場合があります', 6000);
   resetLive();
   const t0 = Date.now();
-  R.sess = { id: 'S' + t0, v: 1, name: '', start: t0, status: 'recording', gps: [], m: [], marks: [], ua: navigator.userAgent, settings: Object.assign({}, settings) };
+  R.sess = { id: 'S' + t0, v: 2, name: '', start: t0, status: 'recording', gps: [], m: [], vz: [], marks: [], ua: navigator.userAgent, settings: Object.assign({}, settings) };
   R.rec = true;
   window.addEventListener('devicemotion', onMotion);
   if ('geolocation' in navigator) R.watchId = navigator.geolocation.watchPosition(onPos, onPosErr, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
@@ -259,6 +330,7 @@ async function start() {
 let saveErrShown = false;
 function saveNow() {
   if (!R.rec || !R.sess || !DB.db) return;
+  sealVz();
   DB.put(R.sess).catch(e => { if (!saveErrShown) { saveErrShown = true; toast('途中保存に失敗しました：' + (e && e.message || e), 6000); } });
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(); });
@@ -283,6 +355,7 @@ async function stop() {
   clearInterval(R.saveTimer);
   try { if (R.wake) await R.wake.release(); } catch (e) { }
   R.wake = null;
+  sealVz();
   s.status = 'done';
   s.end = Date.now();
   $('#btnStart').innerHTML = '<svg class="i" width="1em" height="1em" aria-hidden="true"><use href="#i-play"/></svg>計測開始';
@@ -295,7 +368,7 @@ async function stop() {
   if (!s.name) s.name = defaultName(s);
   try { if (!DB.db) throw new Error('保存領域なし'); await DB.put(s); } catch (e) {
     toast('保存できませんでした。JSON で書き出します。', 6000);
-    await shareOrDownload(fileBase(s) + '.json', new Blob([JSON.stringify(s)], { type: 'application/json' }));
+    await shareOrDownload(fileBase(s) + '.json', new Blob([JSON.stringify(s, jsonReplacer)], { type: 'application/json' }));
     return;
   }
   toast('保存しました');
@@ -347,15 +420,28 @@ function renderLive() {
   $('#vVib').textContent = fmt(R.vib, 2);
   $('#vVibLv').textContent = vibLevel(R.vib);
   const vv = curSpeed();
-  const Rr = vv > 5 && Math.abs(R.omega) > 0.05 ? vv / (Math.abs(R.omega) * C.D2R) : NaN;
+  // 曲線半径：ジャイロがあればジャイロ（細かく、トンネルでも出る）、無ければ GPS
+  const gyro = R.gyroSel >= 0 && Date.now() - R.lastMT < 2000 && Number.isFinite(R.yaw);
+  const w = gyro ? R.yaw : R.omega;
+  const Rr = vv > 5 && Math.abs(w) > 0.05 ? vv / (Math.abs(w) * C.D2R) : NaN;
+  $('#vRLbl').textContent = gyro ? '曲線半径（ジャイロ）' : R.hasGyro && R.rec ? '曲線半径（GPS・ジャイロ照合中）' : '曲線半径（GPS）';
   $('#vR').textContent = !R.rec || !(vv > 8) ? '--' : Rr < 4000 ? Math.round(Rr) : '直線';
-  $('#vCant').textContent = vv > 8 && Rr < 4000 ? (R.omega > 0 ? '右カーブ' : '左カーブ') : ' ';
+  const turn = w > 0 ? '右' : '左';
+  $('#vCant').textContent = vv > 8 && Rr < 4000 ? turn + 'カーブ' + (gyro ? `・${Math.abs(R.yaw).toFixed(1)}°/s` : '') : ' ';
+  // ジャーク・乗り心地
+  const jOk = useSensor && R.ax.signed && Number.isFinite(R.jerk);
+  $('#vJ').textContent = jOk ? (R.jerk > 0 ? '+' : '') + R.jerk.toFixed(2) : '--';
+  setBar('#barJ', jOk ? R.jerk : NaN, 1.5);
+  $('#vJLv').textContent = jOk ? (Math.abs(R.jerk) < 0.25 ? 'なめらか' : Math.abs(R.jerk) < 0.6 ? 'ふつう' : 'ガクッとくる') : (useSensor ? '前後の向きを推定中' : ' ');
+  const awOk = R.rec && R.motionOK && Number.isFinite(R.aw);
+  $('#vAw').textContent = awOk ? R.aw.toFixed(2) : '--';
+  $('#vAwLv').textContent = awOk ? C.comfortLevel(R.aw) : ' ';
   $$('.uAcc').forEach(e => e.textContent = accUnit());
   // 統計
   const dur = R.rec ? (Date.now() - R.sess.start) / 1000 : NaN;
   $('#liveStats').innerHTML = statHTML([
     ['経過時間', fmtDur(dur), ''], ['距離', fmt(R.dist / 1000, 2), 'km'], ['最高速度', fmt(R.vmax * 3.6, 1), 'km/h'],
-    ['最大加速', fmtAcc(R.amax, false), accUnit()], ['最大減速', fmtAcc(R.dmax, false), accUnit()], ['GPS 加速度', fmtAcc(R.aG), accUnit()],
+    ['最大加速', fmtAcc(R.amax, false), accUnit()], ['最大減速', fmtAcc(R.dmax, false), accUnit()], ['最大ジャーク', fmt(R.jmax, 2), 'm/s³'],
   ]);
   let an = '';
   if (R.rec && R.ax) {
@@ -522,7 +608,8 @@ async function openSession(id) {
 function setA(A) {
   V.A = A;
   V.cache = { kmh: Array.from(A.v, v => v * 3.6), lat: Array.from(A.lat), latG: Array.from(A.latG), vib: Array.from(A.vib), R: Array.from(A.R),
-    t: Array.from(A.t), d: Array.from(A.dist, d => d / 1000), unit: null };
+    Rg: Array.from(A.Rg), jerk: Array.from(A.jerk), comfort: A.comfort ? Array.from(A.comfort) : [],
+    t: Array.from(A.t), d: Array.from(A.dist, d => d / 1000), unit: null, specKey: null, spec: null };
 }
 function accCache() {
   const c = V.cache;
@@ -562,7 +649,12 @@ function renderGraph() {
   drawChart($('#cL'), Object.assign({}, common, { includeZero: true, minSpan: 0.5, yFmt: v => +v.toFixed(2),
     series: [{ x, y: c.latG, color: css('--c3'), width: 1 }, { x, y: c.lat, color: css('--c5') }] }));
   drawChart($('#cZ'), Object.assign({}, common, { includeZero: true, minSpan: 0.2, yFmt: v => +v.toFixed(2), series: [{ x, y: c.vib, color: css('--c6') }] }));
-  drawChart($('#cR'), Object.assign({}, common, { yMin: 0, yMaxCap: 3000, minSpan: 200, series: [{ x, y: c.R, color: css('--c5') }] }));
+  drawChart($('#cJ'), Object.assign({}, common, { includeZero: true, minSpan: 1, yFmt: v => +v.toFixed(2), series: [{ x, y: c.jerk, color: css('--c2') }] }));
+  $('#cCLg').textContent = A.hasVz ? '総合' : '前後・左右のみ（上下の記録なし）';
+  drawChart($('#cC'), Object.assign({}, common, { yMin: 0, minSpan: 0.4, yFmt: v => +v.toFixed(2), series: [{ x, y: c.comfort, color: css('--c1') }] }));
+  drawChart($('#cR'), Object.assign({}, common, { yMin: 0, yMaxCap: 3000, minSpan: 200,
+    series: [{ x, y: c.R, color: css('--c3'), width: 1 }, { x, y: c.Rg, color: css('--c5') }] }));
+  drawSpectrum(x0, x1);
   drawMap();
   const S = A.stats;
   const ai = A.axisInfo;
@@ -571,8 +663,28 @@ function renderGraph() {
     ['所要時間', fmtDur(S.dur), ''], ['走行距離', fmt(S.dist / 1000, 2), 'km'], ['最高速度', fmt(S.vmax * 3.6, 1), 'km/h'],
     ['平均速度（走行中）', fmt(S.vavg * 3.6, 1), 'km/h'], ['最大加速度', fmtAcc(S.amax, false), accUnit()], ['最大減速度', fmtAcc(S.dmax, false), accUnit()],
     ['最大横加速度', fmt(S.latMax, 2), 'm/s²'], ['上下振動 RMS', fmt(S.vibRms, 2), 'm/s²'], ['駅間の数', S.nSec, ''],
+    ['最大ジャーク', fmt(S.jerkMax, 2), 'm/s³'], [A.hasVz ? '乗り心地（走行中）' : '乗り心地（前後・左右のみ）', fmt(S.aw, 2), 'm/s² ' + C.comfortLevel(S.aw)], ['最小曲線半径（ジャイロ）', Number.isFinite(S.rgMin) ? Math.round(S.rgMin) : '--', 'm'],
   ]) + `<div class="full sub">${!A.hasM ? 'センサーの記録が無いため、加速度は GPS から計算しています。' : unsigned ? '⚠ 一部の時間は前後の向きが決まっていません（発車・停車が足りない）。設定で向きを指定するとはっきりします。' : '前後の向きは GPS の速度変化と照合して決めています。'}</div>`;
   updateReadout();
+}
+
+// 表示範囲の揺れの周波数（Welch 法）。範囲が変わったときだけ計算し直す
+function drawSpectrum(x0, x1) {
+  const A = V.A, c = V.cache;
+  const tA = V.xMode === 'd' ? A.t[Math.min(A.n - 1, C.lowerBound(c.d, x0))] : x0;
+  const tB = V.xMode === 'd' ? A.t[Math.min(A.n - 1, C.lowerBound(c.d, x1))] : x1;
+  const key = tA.toFixed(1) + '-' + tB.toFixed(1);
+  if (c.specKey !== key) { c.specKey = key; c.spec = A.hasM ? C.spectrum(A, tA, tB) : null; }
+  const sp = c.spec, note = $('#fNote');
+  const fMax = sp && sp.z ? Math.min(30, sp.z.f[sp.z.f.length - 1]) : 5;
+  const ser = [];
+  const asd = o => Array.from(o.psd, p => Math.sqrt(p));
+  if (sp && sp.y) ser.push({ x: Array.from(sp.y.f), y: asd(sp.y), color: css('--c5') });
+  if (sp && sp.z) ser.push({ x: Array.from(sp.z.f), y: asd(sp.z), color: css('--c6') });
+  drawChart($('#cF'), { x0: 0, x1: fMax, yMin: 0, minSpan: 0.01, xFmt: v => v + 'Hz', yFmt: v => +v.toPrecision(2), series: ser });
+  if (!A.hasM) note.textContent = 'センサーの記録がありません。';
+  else if (!sp || (!sp.z && !sp.y)) note.textContent = '表示範囲が短すぎます（10 秒以上にしてください）。' + (A.hasVz ? '' : ' この記録には上下の生の値がありません（v1.3 より前の記録）。');
+  else note.textContent = `いちばん強い揺れ：上下 ${Number.isFinite(sp.peakZ) ? sp.peakZ.toFixed(1) + ' Hz' : '--'}・左右 ${Number.isFinite(sp.peakY) ? sp.peakY.toFixed(1) + ' Hz' : '--'}（縦軸は m/s²/√Hz。左右は約 4 Hz まで）` + (sp.z ? '' : (A.hasVz ? ' 上下はセンサーが遅い（15 Hz 未満）ため出せません。' : ' この記録には上下の生の値がありません（v1.3 より前の記録）。'));
 }
 
 function drawMap() {
@@ -630,7 +742,8 @@ function updateReadout() {
   const i = Math.min(A.n - 1, V.xMode === 'd' ? C.lowerBound(V.cache.d, V.cursor) : C.lowerBound(A.t, V.cursor));
   el.innerHTML = `<b>${fmtClock(A.start + A.t[i] * 1000)}</b>（${fmtDur(A.t[i])}・${fmt(A.dist[i] / 1000, 2)} km）　速度 <b>${fmt(A.v[i] * 3.6, 1)}</b> km/h${A.est[i] ? '（推定）' : ''}
     ／前後 <b>${A.lonOk[i] ? fmtAcc(A.lon[i]) : '±' + fmt(Math.abs(accConv(A.lon[i])), accDig())}</b> ${accUnit()}（GPS ${fmtAcc(A.aG[i])}）／横（体感）${fmt(A.lat[i], 2)} m/s²（GPS 向心 ${fmt(A.latG[i], 2)}）／上下 ${fmt(A.vib[i], 2)}
-    ${Number.isFinite(A.R[i]) ? `／曲線半径 約${Math.round(A.R[i])} m` : ''}${Number.isFinite(A.cant[i]) && A.cant[i] > 0 ? `・推定カント 約${Math.round(A.cant[i])} mm（目安）` : ''}`;
+    ／ジャーク ${fmt(A.jerk[i], 2)} m/s³${A.comfort ? `／乗り心地 ${fmt(A.comfort[i], 2)} m/s²` : ''}${A.yaw && Number.isFinite(A.yaw[i]) ? `／回転 ${fmt(A.yawSigned ? A.yaw[i] : Math.abs(A.yaw[i]), 2)} °/s` : ''}
+    ${Number.isFinite(A.Rg[i]) ? `／曲線半径 約${Math.round(A.Rg[i])} m（ジャイロ）` : Number.isFinite(A.R[i]) ? `／曲線半径 約${Math.round(A.R[i])} m` : ''}${Number.isFinite(A.cant[i]) && A.cant[i] > 0 ? `・推定カント 約${Math.round(A.cant[i])} mm（目安）` : ''}`;
 }
 
 // ---------- 区間画面 ----------
@@ -641,11 +754,11 @@ function renderSections() {
   let html = `<div class="sub">${esc(V.sess.name || '')}：8 秒以上止まったところを停車として区切っています。行をタップするとグラフでその区間を表示します。</div>`;
   if (!secs.length) html += '<p class="sub">走行区間が見つかりませんでした。</p>';
   else {
-    html += '<div class="tblwrap"><table class="tbl"><thead><tr><th>#</th><th>発車</th><th>所要</th><th>距離<br>km</th><th>最高<br>km/h</th><th>平均<br>km/h</th><th>起動加速<br>' + accUnit() + '</th><th>最大減速<br>' + accUnit() + '</th><th>停車</th></tr></thead><tbody>';
+    html += '<div class="tblwrap"><table class="tbl"><thead><tr><th>#</th><th>発車</th><th>所要</th><th>距離<br>km</th><th>最高<br>km/h</th><th>平均<br>km/h</th><th>起動加速<br>' + accUnit() + '</th><th>最大減速<br>' + accUnit() + '</th><th>最大ジャーク<br>m/s³</th><th>乗り心地<br>m/s²' + (A.hasVz ? '' : '<br>前後・左右のみ') + '</th><th>停車</th></tr></thead><tbody>';
     secs.forEach((s, k) => {
-      html += `<tr data-k="${k}"><td>${k + 1}</td><td>${fmtClock(A.start + s.t0 * 1000)}</td><td>${fmtDur(s.dur)}</td><td>${fmt(s.dist / 1000, 2)}</td><td>${fmt(s.vmax * 3.6, 1)}</td><td>${fmt(s.vavg * 3.6, 1)}</td><td>${fmtAcc(s.startAcc, false)}</td><td>${fmtAcc(s.dmax, false)}</td><td>${Number.isFinite(s.dwell) ? fmtDur(s.dwell) : ''}</td></tr>`;
+      html += `<tr data-k="${k}"><td>${k + 1}</td><td>${fmtClock(A.start + s.t0 * 1000)}</td><td>${fmtDur(s.dur)}</td><td>${fmt(s.dist / 1000, 2)}</td><td>${fmt(s.vmax * 3.6, 1)}</td><td>${fmt(s.vavg * 3.6, 1)}</td><td>${fmtAcc(s.startAcc, false)}</td><td>${fmtAcc(s.dmax, false)}</td><td>${fmt(s.jerkMax, 2)}</td><td>${fmt(s.aw, 2)}</td><td>${Number.isFinite(s.dwell) ? fmtDur(s.dwell) : ''}</td></tr>`;
     });
-    html += '</tbody></table></div><div class="sub">起動加速＝3→30 km/h の平均（速度から）。最大減速＝前後加速度（センサーがあればセンサーの 1 秒平均、無ければ GPS）で最も強い減速。前後の向きが決まっていない時間は除く。</div>';
+    html += '</tbody></table></div><div class="sub">起動加速＝3→30 km/h の平均（速度から）。最大減速＝前後加速度（センサーがあればセンサーの 1 秒平均、無ければ GPS）で最も強い減速。前後の向きが決まっていない時間は除く。乗り心地＝ISO 2631 の補正加速度（前後・左右・上下の合計、走行中の平均）。</div>';
   }
   if ((A.marks || []).length) {
     html += '<h3>マーク</h3><div class="tblwrap"><table class="tbl"><thead><tr><th>名前</th><th>時刻</th><th>距離 km</th><th>速度 km/h</th></tr></thead><tbody>';
@@ -693,7 +806,7 @@ async function renderHist() {
       if (ready) { prepared.delete(key); ev.target.textContent = a.toUpperCase(); shareOrDownload(ready.name, ready.blob); return; }
       ev.target.textContent = '準備中…';
       const s = await DB.get(id);
-      const blob = a === 'csv' ? new Blob([C.toCSV(C.analyze(s, settings))], { type: 'text/csv' }) : new Blob([JSON.stringify(s)], { type: 'application/json' });
+      const blob = a === 'csv' ? new Blob([C.toCSV(C.analyze(s, settings))], { type: 'text/csv' }) : new Blob([JSON.stringify(s, jsonReplacer)], { type: 'application/json' });
       const name = fileBase(s) + '.' + a;
       if (navigator.canShare && navigator.canShare({ files: [new File([blob], name, { type: blob.type })] })) {
         // iPhone は「押してすぐ」でないと共有画面が出ないので、準備してからもう一度押してもらう
@@ -726,6 +839,7 @@ async function importFile(file) {
     const s = JSON.parse(await file.text());
     if (!s || !s.start || !Array.isArray(s.gps)) throw new Error('形式が違います');
     s.id = s.id || 'S' + s.start; s.m = s.m || [];
+    s.vz = (s.vz || []).filter(b => b && b.b && b.z).map(b => ({ b: Int32Array.from(b.b), z: Int16Array.from(b.z) }));
     if (await DB.get(s.id) && !confirm('同じ記録がすでにあります。上書きしますか？')) return; s.marks = s.marks || []; s.status = 'done';
     if (!s.sum) { const A = C.analyze(s, settings); s.sum = { dist: A.stats.dist, vmax: A.stats.vmax }; }
     await DB.put(s); toast('読み込みました'); renderHist();
@@ -776,17 +890,17 @@ async function init() {
   const onRange = () => { V.r0 = +$('#r0').value / 1000; V.r1 = +$('#r1').value / 1000; V.cursor = null; renderGraphSoon(); };
   $('#r0').oninput = onRange; $('#r1').oninput = onRange;
   $('#rAll').onclick = () => { $('#r0').value = 0; $('#r1').value = 1000; onRange(); };
-  $$('canvas.chart').forEach(cv => { cv.addEventListener('click', chartTap); });
+  $$('canvas.chart').forEach(cv => { if (cv.id !== 'cF') cv.addEventListener('click', chartTap); });
   $('#btnImport').onclick = () => $('#fileImport').click();
   $('#fileImport').onchange = e => { if (e.target.files[0]) importFile(e.target.files[0]); e.target.value = ''; };
   bindSettings();
   window.addEventListener('resize', () => { if ($('#tab-graph').classList.contains('active')) renderGraphSoon(); });
   setInterval(() => { if ($('#tab-live').classList.contains('active')) renderLive(); }, 200);
-  setInterval(() => { if (R.rec && V.sess && R.sess && V.sess.id === R.sess.id && $('#tab-graph').classList.contains('active')) { setA(C.analyze(R.sess, settings)); renderGraph(); } }, 15000);
+  setInterval(() => { if (R.rec && V.sess && R.sess && V.sess.id === R.sess.id && $('#tab-graph').classList.contains('active')) { setA(C.analyze(R.sess, settings)); renderGraph(); } }, 30000);
   window.addEventListener('beforeunload', e => { if (R.rec) { saveNow(); e.preventDefault(); e.returnValue = ''; } });
   renderLive(); renderHist(); renderSections();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
   $('#ver').textContent = 'v' + APP_VERSION;
 }
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.3.0';
 init();

@@ -44,7 +44,7 @@ main { max-width: 920px; margin: 0 auto; padding: 12px; }
 /* 4つの値 */
 .grid4 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
 .grid4 .card { margin: 0; }
-@media (min-width: 700px) { .grid4 { grid-template-columns: repeat(4, 1fr); } }
+@media (min-width: 700px) { .grid4 { grid-template-columns: repeat(3, 1fr); } }
 .mini { padding: 12px 14px; }
 .mini .lbl { font-size: 12px; font-weight: 600; color: var(--muted); }
 .mini .val { font-size: 28px; font-weight: 600; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; margin: 4px 0 2px; }

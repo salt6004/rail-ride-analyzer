@@ -43,7 +43,9 @@
     <div class="card mini"><div class="lbl">前後加速度</div><div class="val"><span id="vLon">--</span><small class="uAcc">km/h/s</small></div><div class="bar"><i id="barLon"></i></div><div class="sub" id="vLonG">GPS: --</div></div>
     <div class="card mini"><div class="lbl">横加速度（体感）</div><div class="val"><span id="vLat">--</span><small>m/s²</small></div><div class="bar"><i id="barLat"></i></div><div class="sub" id="vLatSide">&nbsp;</div></div>
     <div class="card mini"><div class="lbl">上下振動 RMS</div><div class="val"><span id="vVib">--</span><small>m/s²</small></div><div class="sub" id="vVibLv">&nbsp;</div></div>
-    <div class="card mini"><div class="lbl">曲線半径（GPS）</div><div class="val"><span id="vR">--</span><small>m</small></div><div class="sub" id="vCant">&nbsp;</div></div>
+    <div class="card mini"><div class="lbl" id="vRLbl">曲線半径</div><div class="val"><span id="vR">--</span><small>m</small></div><div class="sub" id="vCant">&nbsp;</div></div>
+    <div class="card mini"><div class="lbl">ジャーク</div><div class="val"><span id="vJ">--</span><small>m/s³</small></div><div class="bar"><i id="barJ"></i></div><div class="sub" id="vJLv">&nbsp;</div></div>
+    <div class="card mini"><div class="lbl">乗り心地（ISO 2631）</div><div class="val"><span id="vAw">--</span><small>m/s²</small></div><div class="sub" id="vAwLv">&nbsp;</div></div>
   </div>
   <div class="card row2">
     <canvas id="gball"></canvas>
@@ -72,7 +74,10 @@
   <div class="card"><div class="ct">前後加速度 <span class="uAcc">km/h/s</span> <span class="lg"><i style="--c:var(--c2)"></i>センサー <i style="--c:var(--c3)"></i>GPS</span></div><canvas class="chart" id="cA"></canvas></div>
   <div class="card"><div class="ct">横加速度 m/s²（＋＝右向き・右カーブで＋） <span class="lg"><i style="--c:var(--c5)"></i>体感 <i style="--c:var(--c3)"></i>GPS 向心</span></div><canvas class="chart" id="cL"></canvas></div>
   <div class="card"><div class="ct">上下振動 RMS m/s²</div><canvas class="chart" id="cZ"></canvas></div>
-  <div class="card"><div class="ct">曲線半径 m（GPS・3000 m 以上は省略）</div><canvas class="chart" id="cR"></canvas></div>
+  <div class="card"><div class="ct">ジャーク m/s³（加速度の変わる速さ） <span class="lg"><i style="--c:var(--c2)"></i>センサー</span></div><canvas class="chart" id="cJ"></canvas></div>
+  <div class="card"><div class="ct">乗り心地 m/s²（ISO 2631 の補正加速度・3 秒平均） <span class="lg"><i style="--c:var(--c1)"></i><span id="cCLg">総合</span></span></div><canvas class="chart" id="cC"></canvas><div class="sub">0.315 未満＝快適、〜0.63＝少し不快、〜1.0＝やや不快、〜1.6＝不快、〜2.5＝かなり不快（ISO 2631-1 の目安。規格では範囲が少し重なる）</div></div>
+  <div class="card"><div class="ct">曲線半径 m（3000 m 以上は省略） <span class="lg"><i style="--c:var(--c5)"></i>ジャイロ <i style="--c:var(--c3)"></i>GPS</span></div><canvas class="chart" id="cR"></canvas></div>
+  <div class="card"><div class="ct">揺れの周波数（表示範囲） <span class="lg"><i style="--c:var(--c6)"></i>上下 <i style="--c:var(--c5)"></i>左右</span></div><canvas class="chart" id="cF"></canvas><div class="sub" id="fNote"></div></div>
   <div class="card"><div class="ct">走行軌跡</div><canvas id="cMap" class="map"></canvas></div>
   <div class="card stats" id="gStats"></div>
 </section>
@@ -119,7 +124,10 @@
       <li><b>横加速度（体感）</b>：車体の左右方向の加速度（右向きが＋）。右カーブでは＋になり、体は外側（左）へ押される。カントがあると実際より小さくなる（超過遠心加速度に近い値）。</li>
       <li><b>GPS 向心</b>：速度 × 進行方位の変わる速さから計算した、カーブの内側へ向かう本当の加速度。体感との差から<b>推定カント</b>を出す（車体の傾きなどで実際より小さめに出る目安）。</li>
       <li><b>上下振動 RMS</b>：上下方向の揺れの強さ。</li>
-      <li><b>曲線半径</b>：GPS の向きの変化から求めた値（目安。GPS の精度に左右される）。</li>
+      <li><b>曲線半径</b>：ジャイロ（スマホの回転センサー）があれば速度 ÷ 回転の速さで求める（細かく、トンネルの中でも出る）。無い端末は GPS の向きの変化から求める（目安）。</li>
+      <li><b>ジャーク</b>：前後加速度の変わる速さ（m/s³）。発車・停車・ブレーキの込め方のなめらかさの目安で、大きいほど「ガクッ」とくる。約 0.5 秒でならした値で、0.25 未満＝なめらか、0.6 以上＝ガクッとくる、を目安に表示。</li>
+      <li><b>乗り心地</b>：ISO 2631-1 の方法で、人が感じやすい揺れの速さを重く数えた加速度（前後・左右・上下の合計、m/s²）。0.315 未満が「快適」の目安。スマホの置き場所（ひざ・テーブル・窓枠）で値が変わるので、比べるときは同じ置き方で。前後・左右はセンサーの値を約 8 Hz にまとめてから計算するので約 2 Hz まで、上下は約 12 Hz までの揺れが正しく数えられます（それより速い揺れは少なめに出ます）。v1.3 より前の記録は上下を含みません。</li>
+      <li><b>揺れの周波数</b>：グラフ画面の表示範囲の揺れを周波数ごとに分けたもの。上下は端末のセンサーの速さの半分（多くは 30 Hz）まで。左右は約 4 Hz まで。上下の生の値は v1.3 以降の記録だけ。</li>
     </ul>
     <p class="sub">iPhone（Safari）・Android（Chrome）どちらでも動きます。ホーム画面に追加するとアプリのように使えます（iPhone：共有ボタン →「ホーム画面に追加」、Android：メニュー →「ホーム画面に追加」）。</p>
     <p class="sub">記録はこの端末のブラウザの中だけにあります。iPhone では Safari とホーム画面のアプリで保存場所が別で、ホーム画面に追加していないと、しばらく使わない間に消えることがあります。大事な記録は「履歴」から JSON で書き出して控えを取ってください。</p>
