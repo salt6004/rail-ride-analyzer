@@ -1,0 +1,17 @@
+{
+  "id": "./",
+  "name": "鉄道乗車アナライザー",
+  "short_name": "乗車アナライザー",
+  "description": "電車に乗りながら速度・加速度・横揺れ・曲線半径を測って分析する",
+  "lang": "ja",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0f1720",
+  "theme_color": "#0f1720",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

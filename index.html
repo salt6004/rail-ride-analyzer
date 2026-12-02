@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1720">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="乗車アナライザー">
+<meta name="description" content="電車に乗りながら速度・加速度・横揺れ・曲線半径を測って分析するアプリ">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+<title>鉄道乗車アナライザー</title>
+</head>
+<body>
+<header id="top">
+  <div class="brand">乗車アナライザー</div>
+  <div class="chips"><span id="chipGps" class="chip">GPS —</span><span id="chipSen" class="chip">センサー —</span><span id="chipRec" class="chip rec hide">● 0:00</span></div>
+</header>
+
+<main>
+<!-- 計測 -->
+<section id="tab-live" class="tab active">
+  <div class="card speed">
+    <div class="spdrow"><span id="spd" class="spd">--.-</span><span class="unit">km/h</span></div>
+    <div id="spdNote" class="sub"></div>
+  </div>
+  <div class="grid4">
+    <div class="card mini"><div class="lbl">前後加速度</div><div class="val"><span id="vLon">--</span><small class="uAcc">km/h/s</small></div><div class="bar"><i id="barLon"></i></div><div class="sub" id="vLonG">GPS: --</div></div>
+    <div class="card mini"><div class="lbl">横加速度（体感）</div><div class="val"><span id="vLat">--</span><small>m/s²</small></div><div class="bar"><i id="barLat"></i></div><div class="sub" id="vLatSide">&nbsp;</div></div>
+    <div class="card mini"><div class="lbl">上下振動 RMS</div><div class="val"><span id="vVib">--</span><small>m/s²</small></div><div class="sub" id="vVibLv">&nbsp;</div></div>
+    <div class="card mini"><div class="lbl">曲線半径（GPS）</div><div class="val"><span id="vR">--</span><small>m</small></div><div class="sub" id="vCant">&nbsp;</div></div>
+  </div>
+  <div class="card row2">
+    <canvas id="gball"></canvas>
+    <div class="livecharts">
+      <div class="ct">速度（直近 2 分）</div><canvas id="lcV"></canvas>
+      <div class="ct">前後加速度</div><canvas id="lcA"></canvas>
+    </div>
+  </div>
+  <div class="card stats" id="liveStats"></div>
+  <div class="sub center" id="axisNote"></div>
+  <div class="actions">
+    <button id="btnStart" class="big primary">▶ 計測開始</button>
+    <button id="btnMark" class="big" disabled>📍 マーク</button>
+  </div>
+</section>
+
+<!-- グラフ -->
+<section id="tab-graph" class="tab">
+  <div class="card">
+    <div class="ghead"><div id="gTitle" class="gtitle">記録を選んでください</div>
+      <div class="seg" id="xMode"><button data-x="t" class="on">時間</button><button data-x="d">距離</button></div></div>
+    <div class="range"><span class="sub">表示範囲</span><input type="range" id="r0" min="0" max="1000" value="0" aria-label="表示範囲の始め"><input type="range" id="r1" min="0" max="1000" value="1000" aria-label="表示範囲の終わり"><button id="rAll" class="small">全体</button></div>
+    <div id="readout" class="readout"></div>
+  </div>
+  <div class="card"><div class="ct">速度 km/h <span class="lg"><i style="--c:var(--c1)"></i>GPS <i style="--c:var(--c4)"></i>センサー推定</span></div><canvas class="chart" id="cV"></canvas></div>
+  <div class="card"><div class="ct">前後加速度 <span class="uAcc">km/h/s</span> <span class="lg"><i style="--c:var(--c2)"></i>センサー <i style="--c:var(--c3)"></i>GPS</span></div><canvas class="chart" id="cA"></canvas></div>
+  <div class="card"><div class="ct">横加速度 m/s²（＋＝右向き・右カーブで＋） <span class="lg"><i style="--c:var(--c5)"></i>体感 <i style="--c:var(--c3)"></i>GPS 向心</span></div><canvas class="chart" id="cL"></canvas></div>
+  <div class="card"><div class="ct">上下振動 RMS m/s²</div><canvas class="chart" id="cZ"></canvas></div>
+  <div class="card"><div class="ct">曲線半径 m（GPS・3000 m 以上は省略）</div><canvas class="chart" id="cR"></canvas></div>
+  <div class="card"><div class="ct">走行軌跡</div><canvas id="cMap" class="map"></canvas></div>
+  <div class="card stats" id="gStats"></div>
+</section>
+
+<!-- 区間 -->
+<section id="tab-sec" class="tab"><div class="card" id="secList"></div></section>
+
+<!-- 履歴 -->
+<section id="tab-hist" class="tab">
+  <div class="actions"><button id="btnImport">JSON を読み込む</button><input type="file" id="fileImport" accept=".json,application/json" hidden></div>
+  <div id="histList"></div>
+  <p class="sub center">記録はこの端末のブラウザの中だけに保存されます（サーバーには送りません）。</p>
+</section>
+
+<!-- 設定 -->
+<section id="tab-set" class="tab">
+  <form id="setForm" class="card form" onsubmit="return false">
+    <h3>表示</h3>
+    <label>加速度の単位
+      <select name="accUnit"><option value="kmhs">km/h/s（鉄道でよく使う）</option><option value="ms2">m/s²</option><option value="g">G</option></select></label>
+    <label>軌間（推定カントの計算）
+      <select name="gauge"><option value="1067">1067 mm（在来線）</option><option value="1435">1435 mm（新幹線・私鉄の一部）</option><option value="1372">1372 mm（京王など）</option></select></label>
+    <h3>前後の向き</h3>
+    <label>スマホの置き方
+      <select name="axisMode"><option value="auto">自動（GPS の速度変化から決める）</option><option value="top">スマホの上端が進行方向</option><option value="bottom">スマホの下端が進行方向</option><option value="right">スマホの右側が進行方向</option><option value="left">スマホの左側が進行方向</option></select></label>
+    <label class="chk"><input type="checkbox" name="invLon"> 前後を反転する</label>
+    <label class="chk"><input type="checkbox" name="invLat"> 左右を反転する</label>
+    <p class="sub">設定を変えると、開いている記録も計算し直します。</p>
+  </form>
+  <div class="card help">
+    <h3>使い方</h3>
+    <ol>
+      <li>スマホを窓枠・テーブル・ひざの上などに置くか、手で持ってなるべく動かさない（向きは自由）。</li>
+      <li>「計測開始」を押し、位置情報と（iPhone は）動きのセンサーを許可する。</li>
+      <li>発車・停車を 1〜2 回すると、GPS の速度変化と照合して前後の向きが自動で決まる（それまで前後加速度は「±」で表示）。</li>
+      <li>途中でスマホを持ち替えると、向きを決め直す。</li>
+      <li>トンネル・地下で GPS が届かないときは、センサーの加速度を積分した推定速度（橙色）になる。</li>
+      <li>画面はつけたまま使う。スリープすると GPS もセンサーも止まる。対応する端末では自動で画面を消さないようにするが、iPhone は念のため「設定 → 画面表示と明るさ → 自動ロック → なし」にしておく。</li>
+      <li>「マーク」で駅などの印を付けられる。終わったら「計測停止」→ グラフ・区間で分析。CSV で Excel にも出せる。</li>
+    </ol>
+    <h3>表示の意味</h3>
+    <ul>
+      <li><b>前後加速度</b>：重力を除いた加速度の進行方向成分（1 秒程度の平均）。＋が加速、−が減速。在来線の起動加速度は 2〜3.5 km/h/s、常用ブレーキは 3〜4.5 km/h/s くらい。</li>
+      <li><b>横加速度（体感）</b>：車体の左右方向の加速度（右向きが＋）。右カーブでは＋になり、体は外側（左）へ押される。カントがあると実際より小さくなる（超過遠心加速度に近い値）。</li>
+      <li><b>GPS 向心</b>：速度 × 進行方位の変わる速さから計算した、カーブの内側へ向かう本当の加速度。体感との差から<b>推定カント</b>を出す（車体の傾きなどで実際より小さめに出る目安）。</li>
+      <li><b>上下振動 RMS</b>：上下方向の揺れの強さ。</li>
+      <li><b>曲線半径</b>：GPS の向きの変化から求めた値（目安。GPS の精度に左右される）。</li>
+    </ul>
+    <p class="sub">iPhone（Safari）・Android（Chrome）どちらでも動きます。ホーム画面に追加するとアプリのように使えます（iPhone：共有ボタン →「ホーム画面に追加」、Android：メニュー →「ホーム画面に追加」）。</p>
+    <p class="sub">記録はこの端末のブラウザの中だけにあります。iPhone では Safari とホーム画面のアプリで保存場所が別で、ホーム画面に追加していないと、しばらく使わない間に消えることがあります。大事な記録は「履歴」から JSON で書き出して控えを取ってください。</p>
+    <p class="sub" id="ver"></p>
+  </div>
+</section>
+</main>
+
+<nav id="nav">
+  <button data-tab="live" class="on"><span>⏱</span>計測</button>
+  <button data-tab="graph"><span>📈</span>グラフ</button>
+  <button data-tab="sec"><span>🚉</span>区間</button>
+  <button data-tab="hist"><span>🗂</span>履歴</button>
+  <button data-tab="set"><span>⚙</span>設定</button>
+</nav>
+<div id="toast"></div>
+<script src="core.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,792 @@
+/* 鉄道乗車アナライザー — 画面・センサー・保存 */
+'use strict';
+const C = window.Core;
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+
+// ---------- 設定 ----------
+const SET_KEY = 'rra_settings_v1';
+const settings = Object.assign({ axisMode: 'auto', invLon: false, invLat: false, accUnit: 'kmhs', gauge: 1067 },
+  JSON.parse(localStorage.getItem(SET_KEY) || '{}'));
+const saveSettings = () => localStorage.setItem(SET_KEY, JSON.stringify(settings));
+const accConv = x => settings.accUnit === 'kmhs' ? x * 3.6 : settings.accUnit === 'g' ? x / C.G0 : x;
+const accUnit = () => ({ kmhs: 'km/h/s', ms2: 'm/s²', g: 'G' })[settings.accUnit];
+const accDig = () => settings.accUnit === 'g' ? 3 : 2;
+const fmtAcc = (x, sign = true) => Number.isFinite(x) ? (sign && x > 0 ? '+' : '') + accConv(x).toFixed(accDig()) : '--';
+const fmt = (x, d) => Number.isFinite(x) ? x.toFixed(d) : '--';
+const fmtDur = s => {
+  if (!Number.isFinite(s)) return '--';
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(ss).padStart(2, '0');
+};
+const fmtClock = ms => { const d = new Date(ms); return d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0'); };
+const fmtDate = ms => { const d = new Date(ms); return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`; };
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+// ---------- 保存（IndexedDB） ----------
+const DB = {
+  db: null,
+  open() {
+    return new Promise((res, rej) => {
+      const r = indexedDB.open('rail-ride-analyzer', 1);
+      r.onupgradeneeded = () => { const d = r.result; d.createObjectStore('sessions', { keyPath: 'id' }); d.createObjectStore('meta', { keyPath: 'id' }); };
+      r.onsuccess = () => { DB.db = r.result; res(); };
+      r.onerror = () => rej(r.error);
+    });
+  },
+  run(stores, mode, fn) {
+    return new Promise((res, rej) => {
+      const tx = DB.db.transaction(stores, mode);
+      let out;
+      const rq = fn(tx);
+      if (rq) rq.onsuccess = () => { out = rq.result; };
+      tx.oncomplete = () => res(out);
+      tx.onerror = () => rej(tx.error);
+      tx.onabort = () => rej(tx.error);
+    });
+  },
+  meta(s) {
+    const g = s.gps || [], m = s.m || [];
+    const lastT = Math.max(g.length ? g[g.length - 1][0] : 0, m.length ? m[m.length - 1][0] : 0);
+    return { id: s.id, name: s.name || '', start: s.start, dur: lastT / 1000, status: s.status, dist: s.sum ? s.sum.dist : NaN, vmax: s.sum ? s.sum.vmax : NaN, nGps: g.length, nM: m.length };
+  },
+  put(s) { return DB.run(['sessions', 'meta'], 'readwrite', tx => { tx.objectStore('sessions').put(s); tx.objectStore('meta').put(DB.meta(s)); }); },
+  get(id) { return DB.run(['sessions'], 'readonly', tx => tx.objectStore('sessions').get(id)); },
+  list() { return DB.run(['meta'], 'readonly', tx => tx.objectStore('meta').getAll()); },
+  del(id) { return DB.run(['sessions', 'meta'], 'readwrite', tx => { tx.objectStore('sessions').delete(id); tx.objectStore('meta').delete(id); }); },
+};
+
+// ---------- 計測 ----------
+const R = {
+  rec: false, sess: null, watchId: null, wake: null,
+  igLP: null, igSlow: null, gRef: null, poseOff: 0, resets: 0, vertLP: null,
+  bin: null, lastMT: 0, mHz: 0, mCnt: 0, mCntT: 0, hasLin: false, motionOK: false,
+  hBuf: [], gpsBuf: [], crsBuf: [], lastFix: null, lastGoodT: 0, stopSince: 0, vG: NaN, vInt: NaN, vEst: false, aG: NaN, omega: NaN,
+  dist: 0, vmax: 0, amax: NaN, dmax: NaN, lon: 0, lat: 0, vib: NaN, ax: null,
+  est: new C.AxisEst(0.995), hist: [], histT: 0, ball: [], lastBinT: 0, timer: null, saveTimer: null,
+};
+
+function resetLive() {
+  Object.assign(R, {
+    igLP: null, igSlow: null, gRef: null, poseOff: 0, resets: 0, vertLP: null, bin: null, lastMT: 0, hasLin: false,
+    hBuf: [], gpsBuf: [], crsBuf: [], lastFix: null, lastGoodT: 0, stopSince: 0, vG: NaN, vInt: NaN, vEst: false, aG: NaN, omega: NaN,
+    dist: 0, vmax: 0, amax: NaN, dmax: NaN, lon: 0, lat: 0, vib: NaN, ax: null, hist: [], histT: 0, ball: [], lastBinT: 0,
+  });
+  R.est = new C.AxisEst(0.995);
+}
+
+const r3 = x => Math.round(x * 1000) / 1000;
+
+function onMotion(e) {
+  const ig = e.accelerationIncludingGravity;
+  if (!ig || ig.x == null) return;
+  R.motionOK = true;
+  const now = Date.now();
+  const dt = R.lastMT ? Math.min(0.2, Math.max(0.001, (now - R.lastMT) / 1000)) : 0.016;
+  R.lastMT = now;
+  R.mCnt++;
+  if (now - R.mCntT >= 1000) { R.mHz = R.mCnt * 1000 / (now - R.mCntT || 1000); R.mCnt = 0; R.mCntT = now; }
+  const G = [ig.x, ig.y, ig.z];
+  const a = e.acceleration;
+  const lin = (a && a.x != null) ? [a.x, a.y, a.z] : null;
+  if (lin) R.hasLin = true;
+  // 上下振動（その時点の重力方向の成分から 0.5 秒の平均を引いたもの）
+  const gH = R.igLP ? C.unit(R.igLP) : C.unit(G);
+  const vert = C.dot(G, gH);
+  R.vertLP = C.lp(R.vertLP, vert, dt, 0.5);
+  const dv = vert - R.vertLP;
+  if (!R.bin) R.bin = { t0: now, n: 0, a: [0, 0, 0], ig: [0, 0, 0], v2: 0, nl: 0 };
+  const b = R.bin;
+  b.n++; b.ig = C.add(b.ig, G); b.v2 += dv * dv;
+  if (lin) { b.a = C.add(b.a, lin); b.nl++; }
+  if (now - b.t0 >= 100) { flushBin(now); R.bin = null; }
+}
+
+function flushBin(now) {
+  const b = R.bin;
+  const ig = C.mul(b.ig, 1 / b.n);
+  const a = b.nl ? C.mul(b.a, 1 / b.nl) : null;
+  const vr = Math.sqrt(b.v2 / b.n);
+  const t = b.t0 + 50;
+  const dt = R.lastBinT ? Math.min(1, (t - R.lastBinT) / 1000) : 0.1;
+  R.lastBinT = t;
+  R.igLP = C.lpv(R.igLP, ig, dt, 1.0);
+  R.igSlow = C.lpv(R.igSlow, ig, dt, 3.0);
+  const gH = C.unit(R.igLP), gS = C.unit(R.igSlow);
+  if (!R.gRef) R.gRef = gS;
+  if (C.dot(gS, R.gRef) < Math.cos(25 * C.D2R)) {
+    R.poseOff += dt;
+    if (R.poseOff > 2) { R.gRef = gS; R.est.reset(); R.poseOff = 0; R.resets++; R.hBuf = []; toast('スマホの向きが変わったので前後の向きを推定し直します'); }
+  } else {
+    R.poseOff = 0;
+    // 基準の重力方向は停車中（車体が水平）だけ少しずつ合わせる。走行中に合わせるとカーブの傾きを覚えてしまう
+    if (R.stopSince && t - R.stopSince > 3000 && R.lastGoodT && t - R.lastGoodT < 3000) R.gRef = C.unit(C.lpv(R.gRef, gS, dt, 20));
+  }
+  const hF = C.projH(ig, R.gRef);
+  const hT = a ? C.projH(a, gH) : hF;
+  R.est.addH(hT);
+  R.hBuf.push({ t, h: hT, hF });
+  while (R.hBuf.length && t - R.hBuf[0].t > 8000) R.hBuf.shift();
+  const ax = R.est.solve(gH, R.gRef, settings);
+  R.ax = ax;
+  const lon = C.dot(hT, ax.f), lat = C.dot(hF, ax.l0);
+  R.lon = C.lp(R.lon, lon, dt, 0.5);
+  R.lat = C.lp(R.lat, lat, dt, 0.5);
+  R.vib = C.lp(R.vib, vr, dt, 1.0);
+  // GPS が途切れたらセンサーで速度を推定（トンネル・地下）
+  // vInt は最後の GPS 速度からいつも積分しておき、GPS が途切れたときだけ表示に使う
+  const stale = !R.lastGoodT || t - R.lastGoodT > 4000;
+  if (ax.signed && Number.isFinite(R.vInt)) R.vInt = Math.max(0, R.vInt + lon * dt);
+  if (stale && ax.signed && Number.isFinite(R.vInt)) {
+    R.vEst = true;
+    if (R.rec) R.dist += R.vInt * dt;
+  } else if (stale) R.vEst = false;
+  if (R.rec) {
+    if (ax.signed) {
+      if (!(R.lon <= R.amax)) R.amax = R.lon;
+      if (!(-R.lon <= R.dmax)) R.dmax = -R.lon;
+    }
+    R.sess.m.push([t - R.sess.start, a ? r3(a[0]) : null, a ? r3(a[1]) : null, a ? r3(a[2]) : null, r3(ig[0]), r3(ig[1]), r3(ig[2]), r3(vr)]);
+  }
+  R.ball.push([R.lon, R.lat]); if (R.ball.length > 50) R.ball.shift();
+  if (t - R.histT >= 250) {
+    R.histT = t;
+    R.hist.push({ t, v: curSpeed(), est: R.vEst, lon: R.lon, lat: R.lat });
+    while (R.hist.length && t - R.hist[0].t > 120000) R.hist.shift();
+  }
+}
+
+function curSpeed() {
+  if (R.lastGoodT && Date.now() - R.lastGoodT <= 4000 && Number.isFinite(R.vG)) return R.vG;
+  if (R.vEst && Number.isFinite(R.vInt)) return R.vInt;
+  return NaN;
+}
+
+function onPos(p) {
+  const c = p.coords, t = Date.now();
+  const spdOk = c.speed != null && Number.isFinite(c.speed) && c.speed >= 0;
+  const hdgOk = c.heading != null && Number.isFinite(c.heading) && c.heading >= 0;
+  const fix = { t, lat: c.latitude, lon: c.longitude, acc: c.accuracy, spd: spdOk ? c.speed : null, hdg: hdgOk ? c.heading : null };
+  if (R.rec) R.sess.gps.push([t - R.sess.start, Math.round(c.latitude * 1e7) / 1e7, Math.round(c.longitude * 1e7) / 1e7,
+    Math.round(c.accuracy * 10) / 10, spdOk ? Math.round(c.speed * 100) / 100 : -1, hdgOk ? Math.round(c.heading * 10) / 10 : -1,
+    c.altitude != null ? Math.round(c.altitude * 10) / 10 : null]);
+  const prev = R.lastFix;
+  let v = fix.spd;
+  if (v == null && prev) {
+    const dt = (t - prev.t) / 1000;
+    if (dt > 0.5 && dt < 6 && fix.acc < 30 && prev.acc < 30) v = C.hav(prev.lat, prev.lon, fix.lat, fix.lon) / dt;
+  }
+  if (fix.acc > 50) v = null;
+  if (v != null && Number.isFinite(R.vG) && R.gpsBuf.length) {
+    const last = R.gpsBuf[R.gpsBuf.length - 1];
+    if (Math.abs(v - last.v) / Math.max(0.5, (t - last.t) / 1000) > 4) v = null;
+  }
+  R.lastFix = fix;
+  if (v == null) return;
+  if (R.rec && R.gpsBuf.length) {
+    const last = R.gpsBuf[R.gpsBuf.length - 1];
+    const dt = (t - last.t) / 1000;
+    if (!R.vEst && dt < 10) R.dist += (v + last.v) / 2 * dt;
+  }
+  R.vG = v; R.vInt = v; R.vEst = false; R.lastGoodT = t;
+  if (v < 0.5) { if (!R.stopSince) R.stopSince = t; } else R.stopSince = 0;
+  if (R.rec && v > R.vmax) R.vmax = v;
+  R.gpsBuf.push({ t, v });
+  while (R.gpsBuf.length && t - R.gpsBuf[0].t > 4000) R.gpsBuf.shift();
+  // GPS 加速度と前後の向きの学習
+  if (R.gpsBuf.length >= 3 && t - R.gpsBuf[0].t >= 1500) {
+    R.aG = C.slope(R.gpsBuf.map(o => o.t / 1000), R.gpsBuf.map(o => o.v));
+  } else R.aG = NaN;
+  const hs = R.hBuf.filter(o => o.t >= t - 4000);
+  const hm = hs.length >= 10 ? C.mul(hs.reduce((s, o) => C.add(s, o.h), [0, 0, 0]), 1 / hs.length) : null;
+  const hmF = hs.length >= 10 ? C.mul(hs.reduce((s, o) => C.add(s, o.hF), [0, 0, 0]), 1 / hs.length) : null;
+  if (hm && Number.isFinite(R.aG)) R.est.addPair(R.aG, hm);
+  // 進行方位の変化 → 曲線
+  let crs = null;
+  if (v > 3) {
+    if (fix.hdg != null) crs = fix.hdg;
+    else if (prev && C.hav(prev.lat, prev.lon, fix.lat, fix.lon) > 8) crs = C.bearing(prev.lat, prev.lon, fix.lat, fix.lon);
+  }
+  if (crs != null) {
+    const lastC = R.crsBuf[R.crsBuf.length - 1];
+    const u = lastC && t - lastC.t < 6000 ? lastC.u + C.wrap180(crs - ((lastC.u % 360) + 360) % 360) : crs;
+    if (!lastC || t - lastC.t >= 6000) R.crsBuf = [];
+    R.crsBuf.push({ t, u });
+  }
+  while (R.crsBuf.length && t - R.crsBuf[0].t > 6000) R.crsBuf.shift();
+  R.omega = R.crsBuf.length >= 3 && t - R.crsBuf[0].t >= 2000 ? C.slope(R.crsBuf.map(o => o.t / 1000), R.crsBuf.map(o => o.u)) : NaN;
+  if (hm && Number.isFinite(R.omega) && v > 5) R.est.addLat(v * R.omega * C.D2R, hm, hmF);
+}
+
+function onPosErr(e) {
+  $('#chipGps').textContent = e.code === 1 ? 'GPS 不許可' : 'GPS エラー';
+  $('#chipGps').className = 'chip bad';
+  if (e.code === 1) toast('位置情報が許可されていません。ブラウザの設定で許可してください。', 6000);
+}
+
+async function requestWake() {
+  try { if ('wakeLock' in navigator) { R.wake = await navigator.wakeLock.request('screen'); } } catch (e) { /* 対応していない端末 */ }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && R.rec) requestWake(); });
+
+async function start() {
+  // iPhone はボタンを押したときにモーションの許可を求める必要がある
+  let motionPerm = 'granted';
+  try {
+    if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+      motionPerm = await DeviceMotionEvent.requestPermission();
+    }
+  } catch (e) { motionPerm = 'error'; }
+  if (motionPerm !== 'granted') toast('動きのセンサーが許可されませんでした。GPS だけで計測します。iPhone で許可し直すには、Safari のこのタブを閉じて開き直すか、設定 → アプリ → Safari → 詳細 → Web サイトデータ でこのサイトを消してください。', 9000);
+  if (!('geolocation' in navigator)) { toast('この端末では位置情報が使えません'); }
+  if (!window.isSecureContext) toast('https で開いていないためセンサーが使えない場合があります', 6000);
+  resetLive();
+  const t0 = Date.now();
+  R.sess = { id: 'S' + t0, v: 1, name: '', start: t0, status: 'recording', gps: [], m: [], marks: [], ua: navigator.userAgent, settings: Object.assign({}, settings) };
+  R.rec = true;
+  window.addEventListener('devicemotion', onMotion);
+  if ('geolocation' in navigator) R.watchId = navigator.geolocation.watchPosition(onPos, onPosErr, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+  requestWake();
+  R.saveTimer = setInterval(saveNow, 60000);
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  $('#btnStart').textContent = '■ 計測停止';
+  $('#btnStart').classList.add('stop');
+  $('#btnMark').disabled = false;
+  $('#chipRec').classList.remove('hide');
+}
+
+let saveErrShown = false;
+function saveNow() {
+  if (!R.rec || !R.sess || !DB.db) return;
+  DB.put(R.sess).catch(e => { if (!saveErrShown) { saveErrShown = true; toast('途中保存に失敗しました：' + (e && e.message || e), 6000); } });
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(); });
+window.addEventListener('pagehide', saveNow);
+
+let busy = false;
+async function onStartStop() {
+  if (busy) return;
+  if (R.rec && !confirm('計測を止めて保存しますか？')) return;
+  busy = true; $('#btnStart').disabled = true;
+  try { await (R.rec ? stop() : start()); }
+  catch (e) { toast('エラー：' + (e && e.message || e), 6000); }
+  finally { busy = false; $('#btnStart').disabled = false; }
+}
+
+async function stop() {
+  const s = R.sess;
+  R.rec = false;
+  window.removeEventListener('devicemotion', onMotion);
+  if (R.watchId != null) navigator.geolocation.clearWatch(R.watchId);
+  R.watchId = null;
+  clearInterval(R.saveTimer);
+  try { if (R.wake) await R.wake.release(); } catch (e) { }
+  R.wake = null;
+  s.status = 'done';
+  s.end = Date.now();
+  $('#btnStart').textContent = '▶ 計測開始';
+  $('#btnStart').classList.remove('stop');
+  $('#btnMark').disabled = true;
+  $('#chipRec').classList.add('hide');
+  if (s.gps.length < 2 && s.m.length < 20) { toast('データが少ないため保存しませんでした'); if (DB.db) await DB.del(s.id).catch(() => {}); return; }
+  const A = C.analyze(s, settings);
+  s.sum = { dist: A.stats.dist, vmax: A.stats.vmax };
+  if (!s.name) s.name = defaultName(s);
+  try { if (!DB.db) throw new Error('保存領域なし'); await DB.put(s); } catch (e) {
+    toast('保存できませんでした。JSON で書き出します。', 6000);
+    await shareOrDownload(fileBase(s) + '.json', new Blob([JSON.stringify(s)], { type: 'application/json' }));
+    return;
+  }
+  toast('保存しました');
+  await openSession(s.id);
+  showTab('graph');
+  renderHist();
+}
+
+function defaultName(s) { return fmtDate(s.start) + ' の乗車'; }
+
+function addMark() {
+  if (!R.rec) return;
+  const n = R.sess.marks.length + 1;
+  R.sess.marks.push([Date.now() - R.sess.start, 'M' + n]);
+  toast('マーク M' + n + ' を付けました');
+}
+
+// ---------- 計測画面の表示 ----------
+function renderLive() {
+  const v = curSpeed();
+  $('#spd').textContent = Number.isFinite(v) ? (v * 3.6).toFixed(1) : '--.-';
+  $('#spd').classList.toggle('est', R.vEst);
+  let note;
+  if (!R.rec) note = '「計測開始」を押すと計測します';
+  else if (R.vEst) note = 'GPS が届かないため、センサーで推定中（橙色）';
+  else if (!R.lastFix) note = 'GPS を探しています…';
+  else note = `GPS 精度 ±${Math.round(R.lastFix.acc)} m`;
+  $('#spdNote').textContent = note;
+  // チップ
+  const gc = $('#chipGps');
+  if (R.lastFix && Date.now() - R.lastFix.t < 5000) { gc.textContent = `GPS ±${Math.round(R.lastFix.acc)}m`; gc.className = 'chip ' + (R.lastFix.acc <= 20 ? 'ok' : 'warn'); }
+  else if (R.rec) { gc.textContent = 'GPS 受信なし'; gc.className = 'chip bad'; }
+  else { gc.textContent = 'GPS —'; gc.className = 'chip'; }
+  const sc = $('#chipSen');
+  if (R.rec && R.motionOK && Date.now() - R.lastMT < 2000) { sc.textContent = `センサー ${Math.round(R.mHz)}Hz`; sc.className = 'chip ok'; }
+  else if (R.rec) { sc.textContent = 'センサーなし'; sc.className = 'chip warn'; }
+  else { sc.textContent = 'センサー —'; sc.className = 'chip'; }
+  if (R.rec) $('#chipRec').textContent = '● ' + fmtDur((Date.now() - R.sess.start) / 1000);
+  // 値
+  const useSensor = R.motionOK && R.ax;
+  const lon = useSensor ? R.lon : R.aG;
+  $('#vLon').textContent = (useSensor && !R.ax.signed) ? '±' + Math.abs(accConv(lon)).toFixed(accDig()) : fmtAcc(lon);
+  $('#vLonG').textContent = 'GPS: ' + fmtAcc(R.aG) + ' ' + accUnit();
+  setBar('#barLon', lon, 1.5);
+  $('#vLat').textContent = useSensor ? (R.ax.latSigned ? fmt(Math.abs(R.lat), 2) : '±' + fmt(Math.abs(R.lat), 2)) : '--';
+  setBar('#barLat', useSensor && R.ax.latSigned ? R.lat : NaN, 1.0);
+  // lat は「右向きが＋」の加速度。体は逆向き（右カーブなら左＝外側）へ押される
+  $('#vLatSide').textContent = useSensor && Math.abs(R.lat) > 0.05 ? (R.ax.latSigned ? '体が' + (R.lat > 0 ? '左' : '右') + 'へ押される' : '左右は推定中') : ' ';
+  $('#vVib').textContent = fmt(R.vib, 2);
+  $('#vVibLv').textContent = vibLevel(R.vib);
+  const vv = curSpeed();
+  const Rr = vv > 5 && Math.abs(R.omega) > 0.05 ? vv / (Math.abs(R.omega) * C.D2R) : NaN;
+  $('#vR').textContent = !R.rec || !(vv > 8) ? '--' : Rr < 4000 ? Math.round(Rr) : '直線';
+  $('#vCant').textContent = vv > 8 && Rr < 4000 ? (R.omega > 0 ? '右カーブ' : '左カーブ') : ' ';
+  $$('.uAcc').forEach(e => e.textContent = accUnit());
+  // 統計
+  const dur = R.rec ? (Date.now() - R.sess.start) / 1000 : NaN;
+  $('#liveStats').innerHTML = statHTML([
+    ['経過時間', fmtDur(dur), ''], ['距離', fmt(R.dist / 1000, 2), 'km'], ['最高速度', fmt(R.vmax * 3.6, 1), 'km/h'],
+    ['最大加速', fmtAcc(R.amax, false), accUnit()], ['最大減速', fmtAcc(R.dmax, false), accUnit()], ['GPS 加速度', fmtAcc(R.aG), accUnit()],
+  ]);
+  let an = '';
+  if (R.rec && R.ax) {
+    an = R.ax.src === 'gps' ? '前後の向き：GPS と照合して決定済み' : R.ax.src === 'manual' ? '前後の向き：設定で指定' : '前後の向き：推定中（発車・停車を待っています）';
+    if (!R.hasLin && R.motionOK) an += '／重力を除いた加速度が無い端末のため体感値を表示';
+  }
+  $('#axisNote').textContent = an;
+  drawBall();
+  drawLiveCharts();
+}
+
+function statHTML(items) {
+  return items.map(([k, v, u]) => `<div><div class="k">${k}</div><div class="v">${v}<small>${u}</small></div></div>`).join('');
+}
+function setBar(sel, x, full) {
+  const el = $(sel);
+  if (!Number.isFinite(x)) { el.style.width = '0'; return; }
+  const w = Math.min(50, Math.abs(x) / full * 50);
+  el.style.width = w + '%';
+  el.style.left = x >= 0 ? '50%' : (50 - w) + '%';
+  el.className = x >= 0 ? 'pos' : 'neg';
+}
+function vibLevel(x) {
+  if (!Number.isFinite(x)) return ' ';
+  return x < 0.1 ? 'とても静か' : x < 0.2 ? '静か' : x < 0.35 ? 'ふつう' : x < 0.6 ? 'やや揺れる' : 'よく揺れる';
+}
+
+// ---------- 描画 ----------
+function setupCanvas(cv) {
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+function timeTicks(min, max, n) {
+  const span = max - min, steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200];
+  const step = steps.find(st => span / st <= n) || 7200, out = [];
+  for (let v = Math.ceil(min / step) * step; v <= max + 1e-9; v += step) out.push(v);
+  return out;
+}
+function niceTicks(min, max, n) {
+  const span = max - min;
+  if (!(span > 0)) return [min];
+  const s0 = span / n, mag = 10 ** Math.floor(Math.log10(s0)), r = s0 / mag;
+  const step = (r < 1.5 ? 1 : r < 3 ? 2 : r < 7 ? 5 : 10) * mag;
+  const out = [];
+  for (let v = Math.ceil(min / step) * step; v <= max + step * 1e-9; v += step) out.push(Math.abs(v) < step * 1e-9 ? 0 : v);
+  return out;
+}
+
+// o: {x0,x1, series:[{x,y,color,width,mask?, dash?}], yMin,yMax, includeZero, minSpan, xFmt, yFmt, marks:[{x,label}], cursor}
+function drawChart(cv, o) {
+  const { ctx, w, h } = setupCanvas(cv);
+  const L = 42, Rm = 8, T = 8, B = 18, pw = w - L - Rm, ph = h - T - B;
+  if (pw < 20 || ph < 20) return;
+  let lo = Infinity, hi = -Infinity;
+  for (const s of o.series) for (let i = 0; i < s.x.length; i++) {
+    const x = s.x[i]; if (x < o.x0 || x > o.x1) continue;
+    const y = s.y[i]; if (!Number.isFinite(y) || (s.mask && !s.mask(i))) continue;
+    if (y < lo) lo = y; if (y > hi) hi = y;
+  }
+  if (!Number.isFinite(lo)) { lo = 0; hi = 1; }
+  if (o.includeZero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  if (o.yMin != null) lo = o.yMin; if (o.yMax != null) hi = o.yMax;
+  if (o.yMaxCap != null) hi = Math.min(hi, o.yMaxCap);
+  const ms = o.minSpan || 1e-6;
+  if (hi - lo < ms) { const c = (hi + lo) / 2; lo = c - ms / 2; hi = c + ms / 2; if (o.includeZero && lo > 0) { hi -= lo; lo = 0; } }
+  const pad = (hi - lo) * 0.06;
+  if (o.yMin == null && !(o.includeZero && lo === 0)) lo -= pad;
+  if (o.yMax == null) hi += pad;
+  const X = x => L + (x - o.x0) / (o.x1 - o.x0) * pw;
+  const Y = y => T + (1 - (y - lo) / (hi - lo)) * ph;
+  ctx.font = '10px system-ui, sans-serif';
+  ctx.strokeStyle = css('--grid'); ctx.fillStyle = css('--muted'); ctx.lineWidth = 1;
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (const v of niceTicks(lo, hi, Math.max(2, Math.floor(ph / 32)))) {
+    const y = Math.round(Y(v)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(L + pw, y); ctx.stroke();
+    ctx.fillText(o.yFmt ? o.yFmt(v) : +v.toPrecision(4), L - 4, y);
+  }
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (const v of (o.timeAxis ? timeTicks : niceTicks)(o.x0, o.x1, Math.max(2, Math.floor(pw / 70)))) {
+    const x = Math.round(X(v)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(x, T); ctx.lineTo(x, T + ph); ctx.stroke();
+    ctx.fillText(o.xFmt ? o.xFmt(v) : v, x, T + ph + 3);
+  }
+  if (lo < 0 && hi > 0) { ctx.strokeStyle = css('--muted'); ctx.beginPath(); ctx.moveTo(L, Y(0)); ctx.lineTo(L + pw, Y(0)); ctx.stroke(); }
+  ctx.save();
+  ctx.beginPath(); ctx.rect(L, T, pw, ph); ctx.clip();
+  for (const m of o.marks || []) {
+    if (m.x < o.x0 || m.x > o.x1) continue;
+    ctx.strokeStyle = css('--c3'); ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(X(m.x), T); ctx.lineTo(X(m.x), T + ph); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = css('--c3'); ctx.textAlign = 'left'; ctx.fillText(m.label, X(m.x) + 2, T + 1);
+  }
+  for (const s of o.series) {
+    ctx.strokeStyle = s.color; ctx.lineWidth = s.width || 1.5; ctx.lineJoin = 'round';
+    ctx.beginPath();
+    let pen = false, col = -1, mn = 0, mx = 0, last = 0;
+    const flush = () => { if (col >= 0) { if (!pen) { ctx.moveTo(col, mn); pen = true; } else ctx.lineTo(col, mn); if (mx !== mn) ctx.lineTo(col, mx); ctx.lineTo(col, last); } };
+    for (let i = 0; i < s.x.length; i++) {
+      const x = s.x[i];
+      if (x < o.x0 || x > o.x1) continue;
+      let y = s.y[i];
+      if (!Number.isFinite(y) || (s.mask && !s.mask(i))) { flush(); col = -1; pen = false; continue; }
+      if (o.yMaxCap != null && y > o.yMaxCap) y = o.yMaxCap;
+      const px = Math.round(X(x) * 2) / 2, py = Y(y);
+      if (px !== col) { flush(); col = px; mn = mx = last = py; }
+      else { if (py < mn) mn = py; if (py > mx) mx = py; last = py; }
+    }
+    flush();
+    ctx.stroke();
+  }
+  if (o.cursor != null && o.cursor >= o.x0 && o.cursor <= o.x1) {
+    ctx.strokeStyle = css('--fg'); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(X(o.cursor), T); ctx.lineTo(X(o.cursor), T + ph); ctx.stroke();
+  }
+  ctx.restore();
+  cv._map = { L, pw, x0: o.x0, x1: o.x1 };
+}
+
+function drawBall() {
+  const cv = $('#gball');
+  const { ctx, w, h } = setupCanvas(cv);
+  const cx = w / 2, cy = h / 2, r = Math.min(w, h) / 2 - 12, full = 2.0; // ±2 m/s²
+  ctx.strokeStyle = css('--grid'); ctx.lineWidth = 1;
+  for (const k of [0.25, 0.5, 0.75, 1]) { ctx.beginPath(); ctx.arc(cx, cy, r * k, 0, Math.PI * 2); ctx.stroke(); }
+  ctx.beginPath(); ctx.moveTo(cx - r, cy); ctx.lineTo(cx + r, cy); ctx.moveTo(cx, cy - r); ctx.lineTo(cx, cy + r); ctx.stroke();
+  ctx.fillStyle = css('--muted'); ctx.font = '10px system-ui'; ctx.textAlign = 'center';
+  ctx.fillText('加速', cx, cy - r - 2); ctx.textBaseline = 'top'; ctx.fillText('減速', cx, cy + r + 2);
+  ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.fillText('右', cx + r + 2, cy); ctx.textAlign = 'right'; ctx.fillText('左', cx - r - 2, cy);
+  const P = ([lo, la]) => [cx + Math.max(-1, Math.min(1, la / full)) * r, cy - Math.max(-1, Math.min(1, lo / full)) * r];
+  ctx.strokeStyle = css('--c1'); ctx.globalAlpha = 0.4; ctx.beginPath();
+  R.ball.forEach((b, i) => { const [x, y] = P(b); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke(); ctx.globalAlpha = 1;
+  if (R.ball.length) { const [x, y] = P(R.ball[R.ball.length - 1]); ctx.fillStyle = css('--c1'); ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2); ctx.fill(); }
+  ctx.fillStyle = css('--muted'); ctx.textAlign = 'left'; ctx.textBaseline = 'bottom'; ctx.fillText('外周 2 m/s²', 2, h - 1);
+}
+
+function drawLiveCharts() {
+  const now = Date.now();
+  const H = R.hist;
+  const x = H.map(o => (o.t - now) / 1000), v = H.map(o => o.v * 3.6), lon = H.map(o => accConv(o.lon));
+  const xf = s => s === 0 ? '今' : Math.round(s) + 's';
+  drawChart($('#lcV'), { x0: -120, x1: 0, includeZero: true, minSpan: 20, xFmt: xf, timeAxis: true,
+    series: [{ x, y: v, color: css('--c1'), mask: i => !H[i].est }, { x, y: v, color: css('--c4'), mask: i => H[i].est }] });
+  drawChart($('#lcA'), { x0: -120, x1: 0, includeZero: true, minSpan: settings.accUnit === 'g' ? 0.1 : settings.accUnit === 'kmhs' ? 3 : 1, xFmt: xf, timeAxis: true,
+    yFmt: v => +v.toFixed(2), series: [{ x, y: lon, color: css('--c2') }] });
+}
+
+// ---------- グラフ画面 ----------
+const V = { sess: null, A: null, xMode: 't', r0: 0, r1: 1, cursor: null };
+
+async function openSession(id) {
+  const s = await DB.get(id);
+  if (!s) { toast('記録が見つかりません'); return; }
+  V.sess = s; V.r0 = 0; V.r1 = 1; V.cursor = null;
+  $('#r0').value = 0; $('#r1').value = 1000;
+  reanalyze();
+}
+function setA(A) {
+  V.A = A;
+  V.cache = { kmh: Array.from(A.v, v => v * 3.6), lat: Array.from(A.lat), latG: Array.from(A.latG), vib: Array.from(A.vib), R: Array.from(A.R),
+    t: Array.from(A.t), d: Array.from(A.dist, d => d / 1000), unit: null };
+}
+function accCache() {
+  const c = V.cache;
+  if (c.unit !== settings.accUnit) { c.unit = settings.accUnit; c.aG = Array.from(V.A.aG, accConv); c.lon = Array.from(V.A.lon, accConv); }
+  return c;
+}
+let rafPending = false;
+function renderGraphSoon() { if (rafPending) return; rafPending = true; requestAnimationFrame(() => { rafPending = false; renderGraph(); }); }
+function reanalyze() {
+  if (!V.sess) return;
+  setA(C.analyze(V.sess, settings));
+  renderGraph(); renderSections();
+}
+
+function xArr() { return V.xMode === 'd' ? V.cache.d : V.cache.t; }
+function xRange() {
+  const xs = xArr(), n = xs.length;
+  if (!n) return [0, 1];
+  const a = xs[0], b = xs[n - 1] > a ? xs[n - 1] : a + 1;
+  const x0 = a + (b - a) * Math.min(V.r0, V.r1), x1 = a + (b - a) * Math.max(V.r0, V.r1);
+  return [x0, x1 > x0 ? x1 : x0 + (b - a) / 1000];
+}
+
+function renderGraph() {
+  const A = V.A;
+  if (!A || !A.n || !V.cache) { $('#gTitle').textContent = '記録がありません（履歴から選んでください）'; return; }
+  $('#gTitle').textContent = (V.sess.name || defaultName(V.sess)) + (V.sess.status === 'recording' ? '（計測中）' : '');
+  const x = xArr(), [x0, x1] = xRange();
+  const xFmt = V.xMode === 'd' ? (v => +v.toFixed(2) + 'km') : (v => fmtDur(v));
+  const marks = (A.marks || []).map(([t, l]) => ({ x: V.xMode === 'd' ? A.dist[Math.min(A.n - 1, C.lowerBound(A.t, t / 1000))] / 1000 : t / 1000, label: l }));
+  const common = { x0, x1, xFmt, marks, cursor: V.cursor, timeAxis: V.xMode === 't' };
+  const c = accCache(), kmh = c.kmh;
+  drawChart($('#cV'), Object.assign({}, common, { includeZero: true, minSpan: 20,
+    series: [{ x, y: kmh, color: css('--c1'), mask: i => !A.est[i] }, { x, y: kmh, color: css('--c4'), mask: i => !!A.est[i] }] }));
+  drawChart($('#cA'), Object.assign({}, common, { includeZero: true, minSpan: settings.accUnit === 'g' ? 0.1 : settings.accUnit === 'kmhs' ? 3 : 1, yFmt: v => +v.toFixed(2),
+    series: [{ x, y: c.aG, color: css('--c3'), width: 1 }, { x, y: c.lon, color: css('--c2') }] }));
+  drawChart($('#cL'), Object.assign({}, common, { includeZero: true, minSpan: 0.5, yFmt: v => +v.toFixed(2),
+    series: [{ x, y: c.latG, color: css('--c3'), width: 1 }, { x, y: c.lat, color: css('--c5') }] }));
+  drawChart($('#cZ'), Object.assign({}, common, { includeZero: true, minSpan: 0.2, yFmt: v => +v.toFixed(2), series: [{ x, y: c.vib, color: css('--c6') }] }));
+  drawChart($('#cR'), Object.assign({}, common, { yMin: 0, yMaxCap: 3000, minSpan: 200, series: [{ x, y: c.R, color: css('--c5') }] }));
+  drawMap();
+  const S = A.stats;
+  const ai = A.axisInfo;
+  const unsigned = A.hasM && ai.some(a => !a.signed);
+  $('#gStats').innerHTML = statHTML([
+    ['所要時間', fmtDur(S.dur), ''], ['走行距離', fmt(S.dist / 1000, 2), 'km'], ['最高速度', fmt(S.vmax * 3.6, 1), 'km/h'],
+    ['平均速度（走行中）', fmt(S.vavg * 3.6, 1), 'km/h'], ['最大加速度', fmtAcc(S.amax, false), accUnit()], ['最大減速度', fmtAcc(S.dmax, false), accUnit()],
+    ['最大横加速度', fmt(S.latMax, 2), 'm/s²'], ['上下振動 RMS', fmt(S.vibRms, 2), 'm/s²'], ['駅間の数', S.nSec, ''],
+  ]) + `<div class="full sub">${!A.hasM ? 'センサーの記録が無いため、加速度は GPS から計算しています。' : unsigned ? '⚠ 一部の時間は前後の向きが決まっていません（発車・停車が足りない）。設定で向きを指定するとはっきりします。' : '前後の向きは GPS の速度変化と照合して決めています。'}</div>`;
+  updateReadout();
+}
+
+function drawMap() {
+  const cv = $('#cMap'), A = V.A, P = A.gps;
+  const { ctx, w, h } = setupCanvas(cv);
+  if (P.n < 2) { ctx.fillStyle = css('--muted'); ctx.fillText('GPS の記録がありません', 10, 20); return; }
+  const [x0, x1] = xRange();
+  // 表示範囲の GPS 点
+  const tOf = V.xMode === 'd' ? (j => A.dist[Math.min(A.n - 1, C.lowerBound(A.t, P.t[j]))] / 1000) : (j => P.t[j]);
+  const idx = []; for (let j = 0; j < P.n; j++) { const xx = tOf(j); if (xx >= x0 && xx <= x1) idx.push(j); }
+  if (idx.length < 2) return;
+  let la0 = Infinity, la1 = -Infinity, lo0 = Infinity, lo1 = -Infinity;
+  for (const j of idx) { la0 = Math.min(la0, P.lat[j]); la1 = Math.max(la1, P.lat[j]); lo0 = Math.min(lo0, P.lon[j]); lo1 = Math.max(lo1, P.lon[j]); }
+  const kx = Math.cos((la0 + la1) / 2 * C.D2R);
+  const sw = Math.max(1e-6, (lo1 - lo0) * kx), sh = Math.max(1e-6, la1 - la0);
+  const sc = Math.min((w - 20) / sw, (h - 20) / sh);
+  const ox = (w - sw * sc) / 2, oy = (h - sh * sc) / 2;
+  const X = lo => ox + (lo - lo0) * kx * sc, Y = la => h - oy - (la - la0) * sc;
+  const vmax = Math.max(1, ...idx.map(j => Number.isFinite(P.v[j]) ? P.v[j] : 0));
+  ctx.lineWidth = 3; ctx.lineCap = 'round';
+  for (let q = 1; q < idx.length; q++) {
+    const a = idx[q - 1], b = idx[q];
+    if (P.t[b] - P.t[a] > 30) continue;
+    const vv = Number.isFinite(P.v[b]) ? P.v[b] : 0;
+    ctx.strokeStyle = `hsl(${220 - 220 * Math.min(1, vv / vmax)},80%,55%)`;
+    ctx.beginPath(); ctx.moveTo(X(P.lon[a]), Y(P.lat[a])); ctx.lineTo(X(P.lon[b]), Y(P.lat[b])); ctx.stroke();
+  }
+  const dot = (j, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(X(P.lon[j]), Y(P.lat[j]), 5, 0, Math.PI * 2); ctx.fill(); };
+  dot(idx[0], '#2ecc71'); dot(idx[idx.length - 1], '#e74c3c');
+  if (V.cursor != null) {
+    const t = V.xMode === 'd' ? A.t[Math.min(A.n - 1, C.lowerBound(V.cache.d, V.cursor))] : V.cursor;
+    const j = Math.min(P.n - 1, C.lowerBound(P.t, t));
+    ctx.strokeStyle = css('--fg'); ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(X(P.lon[j]), Y(P.lat[j]), 7, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.fillStyle = css('--muted'); ctx.font = '10px system-ui'; ctx.textAlign = 'left';
+  ctx.fillText(`青＝遅い → 赤＝速い（最高 ${(vmax * 3.6).toFixed(0)} km/h）・始点＝緑・終点＝赤`, 6, 12);
+  const bar = [100, 200, 500, 1000, 2000, 5000, 10000].find(m => m * sc / 111320 > 50) || 10000;
+  ctx.fillRect(w - 10 - bar * sc / 111320, h - 8, bar * sc / 111320, 2);
+  ctx.textAlign = 'right'; ctx.fillText(bar >= 1000 ? bar / 1000 + ' km' : bar + ' m', w - 10, h - 12);
+}
+
+function chartTap(ev) {
+  const cv = ev.currentTarget, m = cv._map;
+  if (!m || !V.A) return;
+  const r = cv.getBoundingClientRect();
+  const px = (ev.touches ? ev.touches[0].clientX : ev.clientX) - r.left;
+  const x = m.x0 + (px - m.L) / m.pw * (m.x1 - m.x0);
+  V.cursor = Math.max(m.x0, Math.min(m.x1, x));
+  renderGraph();
+}
+
+function updateReadout() {
+  const A = V.A, el = $('#readout');
+  if (!A || V.cursor == null) { el.textContent = 'グラフをタップすると、その時点の値を表示します'; return; }
+  const i = Math.min(A.n - 1, V.xMode === 'd' ? C.lowerBound(V.cache.d, V.cursor) : C.lowerBound(A.t, V.cursor));
+  el.innerHTML = `<b>${fmtClock(A.start + A.t[i] * 1000)}</b>（${fmtDur(A.t[i])}・${fmt(A.dist[i] / 1000, 2)} km）　速度 <b>${fmt(A.v[i] * 3.6, 1)}</b> km/h${A.est[i] ? '（推定）' : ''}
+    ／前後 <b>${A.lonOk[i] ? fmtAcc(A.lon[i]) : '±' + fmt(Math.abs(accConv(A.lon[i])), accDig())}</b> ${accUnit()}（GPS ${fmtAcc(A.aG[i])}）／横（体感）${fmt(A.lat[i], 2)} m/s²（GPS 向心 ${fmt(A.latG[i], 2)}）／上下 ${fmt(A.vib[i], 2)}
+    ${Number.isFinite(A.R[i]) ? `／曲線半径 約${Math.round(A.R[i])} m` : ''}${Number.isFinite(A.cant[i]) && A.cant[i] > 0 ? `・推定カント 約${Math.round(A.cant[i])} mm（目安）` : ''}`;
+}
+
+// ---------- 区間画面 ----------
+function renderSections() {
+  const A = V.A, box = $('#secList');
+  if (!A) { box.innerHTML = '<p class="sub">記録を選ぶと、停車で区切った駅間ごとの成績を表示します。</p>'; return; }
+  const secs = A.sections;
+  let html = `<div class="sub">${esc(V.sess.name || '')}：8 秒以上止まったところを停車として区切っています。行をタップするとグラフでその区間を表示します。</div>`;
+  if (!secs.length) html += '<p class="sub">走行区間が見つかりませんでした。</p>';
+  else {
+    html += '<div class="tblwrap"><table class="tbl"><thead><tr><th>#</th><th>発車</th><th>所要</th><th>距離<br>km</th><th>最高<br>km/h</th><th>平均<br>km/h</th><th>起動加速<br>' + accUnit() + '</th><th>最大減速<br>' + accUnit() + '</th><th>停車</th></tr></thead><tbody>';
+    secs.forEach((s, k) => {
+      html += `<tr data-k="${k}"><td>${k + 1}</td><td>${fmtClock(A.start + s.t0 * 1000)}</td><td>${fmtDur(s.dur)}</td><td>${fmt(s.dist / 1000, 2)}</td><td>${fmt(s.vmax * 3.6, 1)}</td><td>${fmt(s.vavg * 3.6, 1)}</td><td>${fmtAcc(s.startAcc, false)}</td><td>${fmtAcc(s.dmax, false)}</td><td>${Number.isFinite(s.dwell) ? fmtDur(s.dwell) : ''}</td></tr>`;
+    });
+    html += '</tbody></table></div><div class="sub">起動加速＝3→30 km/h の平均（速度から）。最大減速＝前後加速度（センサーがあればセンサーの 1 秒平均、無ければ GPS）で最も強い減速。前後の向きが決まっていない時間は除く。</div>';
+  }
+  if ((A.marks || []).length) {
+    html += '<h3>マーク</h3><div class="tblwrap"><table class="tbl"><thead><tr><th>名前</th><th>時刻</th><th>距離 km</th><th>速度 km/h</th></tr></thead><tbody>';
+    for (const [t, l] of A.marks) {
+      const i = Math.min(A.n - 1, C.lowerBound(A.t, t / 1000));
+      html += `<tr><td>${esc(l)}</td><td>${fmtClock(A.start + t)}</td><td>${fmt(A.dist[i] / 1000, 2)}</td><td>${fmt(A.v[i] * 3.6, 1)}</td></tr>`;
+    }
+    html += '</tbody></table></div>';
+  }
+  box.innerHTML = html;
+  $$('tr[data-k]', box).forEach(tr => tr.onclick = () => {
+    const s = secs[+tr.dataset.k];
+    const t0 = A.t[0], T = A.t[A.n - 1] - t0 || 1;
+    V.xMode = 't'; $$('#xMode button').forEach(b => b.classList.toggle('on', b.dataset.x === 't'));
+    V.r0 = Math.max(0, (s.t0 - t0 - 10) / T); V.r1 = Math.min(1, (s.t1 - t0 + 10) / T);
+    $('#r0').value = Math.round(V.r0 * 1000); $('#r1').value = Math.round(V.r1 * 1000);
+    V.cursor = null;
+    showTab('graph');
+  });
+}
+
+// ---------- 履歴 ----------
+async function renderHist() {
+  const list = (await DB.list()).sort((a, b) => b.start - a.start);
+  const box = $('#histList');
+  if (!list.length) { box.innerHTML = '<p class="sub">まだ記録がありません。</p>'; return; }
+  box.innerHTML = list.map(m => `<div class="card hist" data-id="${m.id}">
+    <div class="hname">${esc(m.name || fmtDate(m.start))}${m.status === 'interrupted' ? ' <span class="chip warn">途中で終了</span>' : ''}${R.rec && R.sess && R.sess.id === m.id ? ' <span class="chip rec">計測中</span>' : ''}</div>
+    <div class="sub">${fmtDate(m.start)}・${fmtDur(m.dur)}${Number.isFinite(m.dist) ? '・' + (m.dist / 1000).toFixed(2) + ' km' : ''}${Number.isFinite(m.vmax) ? '・最高 ' + (m.vmax * 3.6).toFixed(0) + ' km/h' : ''}</div>
+    <div class="hbtn"><button data-a="open" class="primary">開く</button><button data-a="ren">名前</button><button data-a="csv">CSV</button><button data-a="json">JSON</button><button data-a="del" class="danger">削除</button></div></div>`).join('');
+  $$('.hist', box).forEach(card => card.onclick = async ev => {
+    const a = ev.target.dataset && ev.target.dataset.a; if (!a) return;
+    const id = card.dataset.id;
+    if (a === 'open') { await openSession(id); showTab('graph'); }
+    if (a === 'ren') {
+      const s = await DB.get(id); const nm = prompt('名前', s.name || ''); if (nm == null) return;
+      s.name = nm.trim();
+      const live = R.rec && R.sess && R.sess.id === id;
+      if (live) R.sess.name = s.name;
+      await DB.put(live ? R.sess : s);
+      if (V.sess && V.sess.id === id) V.sess.name = s.name; renderHist();
+    }
+    if (a === 'csv' || a === 'json') {
+      const key = id + a, ready = prepared.get(key);
+      if (ready) { prepared.delete(key); ev.target.textContent = a.toUpperCase(); shareOrDownload(ready.name, ready.blob); return; }
+      ev.target.textContent = '準備中…';
+      const s = await DB.get(id);
+      const blob = a === 'csv' ? new Blob([C.toCSV(C.analyze(s, settings))], { type: 'text/csv' }) : new Blob([JSON.stringify(s)], { type: 'application/json' });
+      const name = fileBase(s) + '.' + a;
+      if (navigator.canShare && navigator.canShare({ files: [new File([blob], name, { type: blob.type })] })) {
+        // iPhone は「押してすぐ」でないと共有画面が出ないので、準備してからもう一度押してもらう
+        prepared.set(key, { name, blob }); ev.target.textContent = a.toUpperCase() + 'を送る'; toast('準備できました。もう一度押すと共有します');
+      } else { ev.target.textContent = a.toUpperCase(); shareOrDownload(name, blob); }
+    }
+    if (a === 'del') {
+      if (R.rec && R.sess && R.sess.id === id) { toast('計測中の記録は消せません'); return; }
+      if (!confirm('この記録を削除します。元に戻せません。よろしいですか？')) return;
+      await DB.del(id); if (V.sess && V.sess.id === id) { V.sess = null; V.A = null; } renderHist();
+    }
+  });
+}
+const prepared = new Map();
+function fileBase(s) {
+  const d = new Date(s.start);
+  return `乗車_${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
+}
+async function shareOrDownload(name, blob) {
+  try {
+    const file = new File([blob], name, { type: blob.type });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); return; }
+  } catch (e) { if (e && e.name === 'AbortError') return; }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+}
+async function importFile(file) {
+  try {
+    const s = JSON.parse(await file.text());
+    if (!s || !s.start || !Array.isArray(s.gps)) throw new Error('形式が違います');
+    s.id = s.id || 'S' + s.start; s.m = s.m || [];
+    if (await DB.get(s.id) && !confirm('同じ記録がすでにあります。上書きしますか？')) return; s.marks = s.marks || []; s.status = 'done';
+    if (!s.sum) { const A = C.analyze(s, settings); s.sum = { dist: A.stats.dist, vmax: A.stats.vmax }; }
+    await DB.put(s); toast('読み込みました'); renderHist();
+  } catch (e) { toast('読み込めませんでした：' + e.message, 5000); }
+}
+
+// ---------- 共通 ----------
+let toastTimer;
+function toast(msg, ms = 3000) {
+  const el = $('#toast'); el.textContent = msg; el.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), ms);
+}
+function showTab(name) {
+  $$('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + name));
+  $$('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+  window.scrollTo(0, 0);
+  if (name === 'graph') { if (R.rec && (!V.sess || V.sess.id === R.sess.id)) { V.sess = R.sess; setA(C.analyze(R.sess, settings)); renderSections(); } renderGraph(); }
+  if (name === 'sec') renderSections();
+  if (name === 'hist') renderHist();
+}
+
+function bindSettings() {
+  const f = $('#setForm');
+  f.axisMode.value = settings.axisMode; f.accUnit.value = settings.accUnit; f.gauge.value = String(settings.gauge);
+  f.invLon.checked = settings.invLon; f.invLat.checked = settings.invLat;
+  f.onchange = () => {
+    settings.axisMode = f.axisMode.value; settings.accUnit = f.accUnit.value; settings.gauge = +f.gauge.value;
+    settings.invLon = f.invLon.checked; settings.invLat = f.invLat.checked;
+    saveSettings(); if (V.sess) reanalyze();
+  };
+}
+
+async function init() {
+  try { await DB.open(); } catch (e) { toast('保存領域が開けません（プライベートモード？）', 6000); }
+  // 前回途中で終わった記録の印を直す
+  try {
+    for (const m of await DB.list()) if (m.status === 'recording') {
+      const s = await DB.get(m.id); s.status = 'interrupted';
+      try { const A = C.analyze(s, settings); s.sum = { dist: A.stats.dist, vmax: A.stats.vmax }; } catch (e) { }
+      if (!s.name) s.name = defaultName(s);
+      await DB.put(s);
+    }
+  } catch (e) { }
+  $('#btnStart').onclick = onStartStop;
+  $('#btnMark').onclick = addMark;
+  $$('#nav button').forEach(b => b.onclick = () => showTab(b.dataset.tab));
+  $$('#xMode button').forEach(b => b.onclick = () => { V.xMode = b.dataset.x; V.cursor = null; $$('#xMode button').forEach(x => x.classList.toggle('on', x === b)); renderGraph(); });
+  const onRange = () => { V.r0 = +$('#r0').value / 1000; V.r1 = +$('#r1').value / 1000; V.cursor = null; renderGraphSoon(); };
+  $('#r0').oninput = onRange; $('#r1').oninput = onRange;
+  $('#rAll').onclick = () => { $('#r0').value = 0; $('#r1').value = 1000; onRange(); };
+  $$('canvas.chart').forEach(cv => { cv.addEventListener('click', chartTap); });
+  $('#btnImport').onclick = () => $('#fileImport').click();
+  $('#fileImport').onchange = e => { if (e.target.files[0]) importFile(e.target.files[0]); e.target.value = ''; };
+  bindSettings();
+  window.addEventListener('resize', () => { if ($('#tab-graph').classList.contains('active')) renderGraphSoon(); });
+  setInterval(() => { if ($('#tab-live').classList.contains('active')) renderLive(); }, 200);
+  setInterval(() => { if (R.rec && V.sess && R.sess && V.sess.id === R.sess.id && $('#tab-graph').classList.contains('active')) { setA(C.analyze(R.sess, settings)); renderGraph(); } }, 15000);
+  window.addEventListener('beforeunload', e => { if (R.rec) { saveNow(); e.preventDefault(); e.returnValue = ''; } });
+  renderLive(); renderHist(); renderSections();
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  $('#ver').textContent = 'v' + APP_VERSION;
+}
+const APP_VERSION = '1.1.0';
+init();
