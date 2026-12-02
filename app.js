@@ -57,13 +57,21 @@ const DB = {
   del(id) { return DB.run(['sessions', 'meta'], 'readwrite', tx => { tx.objectStore('sessions').delete(id); tx.objectStore('meta').delete(id); }); },
 };
 
+// ---------- 端末ごとに覚えること ----------
+// sgn：加速度の符号（+1 仕様どおり / −1 逆 / 0 まだ不明）。前後とカーブの両方が分かったときに観測して覚える。
+// gmap：ジャイロの軸の対応（core.gyroVec の 0〜3、−1 まだ不明）。持ち替えたときの重力の向きの変わり方と照らして覚える。
+const DEV_KEY = 'rra_dev_v1';
+const devInfo = Object.assign({ sgn: 0, sgnE: 0, gmap: -1, gVotes: [0, 0, 0, 0] }, JSON.parse(localStorage.getItem(DEV_KEY) || '{}'));
+const saveDev = () => { try { localStorage.setItem(DEV_KEY, JSON.stringify(devInfo)); } catch (e) { } };
+const axOpt = () => Object.assign({}, settings, { sgn: devInfo.sgn, ua: navigator.userAgent, noCurve: R.motionOK && !R.hasLin });
+
 // ---------- 計測 ----------
 const R = {
   rec: false, sess: null, watchId: null, wake: null,
   igLP: null, igSlow: null, gRef: null, poseOff: 0, resets: 0, vertLP: null,
   bin: null, lastMT: 0, mHz: 0, mCnt: 0, mCntT: 0, hasLin: false, motionOK: false,
-  hBuf: [], gpsBuf: [], crsBuf: [], lastFix: null, lastGoodT: 0, stopSince: 0, vG: NaN, vInt: NaN, vEst: false, aG: NaN, omega: NaN,
-  dist: 0, vmax: 0, amax: NaN, dmax: NaN, lon: 0, lat: 0, vib: NaN, ax: null,
+  hBuf: [], gpsBuf: [], crsBuf: [], posHist: [], lastFix: null, lastTs: null, lastPos: null, jumpN: 0, lastGoodT: 0, stopSince: 0, vG: NaN, vEst: false, aG: NaN, omega: NaN,
+  dist: 0, vmax: 0, amax: NaN, dmax: NaN, lon: 0, lat: 0, vib: NaN, ax: null, kf: null, burst: null, wHist: [], rotN: 0, sgnT: 0, hLP: null, wNoise: NaN, wNoiseN: 0,
   jerk: NaN, lonPrev: NaN, fPrev: null, srcPrev: '', jHold: 0, yaw: NaN, gy: null, gyroSel: -1, hasGyro: false, wk: null, fx: null, fy: null, binHz: 10, cw2: NaN, aw: NaN, jmax: NaN, vzBlk: null,
   est: new C.AxisEst(0.995), hist: [], histT: 0, ball: [], lastBinT: 0, timer: null, saveTimer: null,
 };
@@ -71,14 +79,41 @@ const R = {
 function resetLive() {
   Object.assign(R, {
     igLP: null, igSlow: null, gRef: null, poseOff: 0, resets: 0, vertLP: null, bin: null, lastMT: 0, hasLin: false,
-    hBuf: [], gpsBuf: [], crsBuf: [], lastFix: null, lastGoodT: 0, stopSince: 0, vG: NaN, vInt: NaN, vEst: false, aG: NaN, omega: NaN,
-    dist: 0, vmax: 0, amax: NaN, dmax: NaN, lon: 0, lat: 0, vib: NaN, ax: null, hist: [], histT: 0, ball: [], lastBinT: 0,
+    hBuf: [], gpsBuf: [], crsBuf: [], posHist: [], lastFix: null, lastTs: null, lastPos: null, jumpN: 0, lastGoodT: 0, stopSince: 0, vG: NaN, vEst: false, aG: NaN, omega: NaN,
+    dist: 0, vmax: 0, amax: NaN, dmax: NaN, lon: 0, lat: 0, vib: NaN, ax: null, kf: null, burst: null, wHist: [], rotN: 0, sgnT: 0, hLP: null, wNoise: NaN, wNoiseN: 0, hist: [], histT: 0, ball: [], lastBinT: 0,
     jerk: NaN, lonPrev: NaN, fPrev: null, srcPrev: '', jHold: 0, yaw: NaN, gy: null, gyroSel: -1, hasGyro: false, wk: null, fx: null, fy: null, binHz: 10, cw2: NaN, aw: NaN, jmax: NaN, vzBlk: null,
   });
   R.est = new C.AxisEst(0.995);
 }
 
 const r3 = x => Math.round(x * 1000) / 1000;
+
+// ---------- 速度のカルマンフィルタ（core.smoothSpeed の実時間版） ----------
+// 状態 [v, b]。センサーの前後加速度で予測し、GPS 速度で直す。GPS が途切れても前後の向きが決まっていれば予測を続ける
+function kfPredict(t, a) {
+  const k = R.kf; if (!k) return;
+  const dt = (t - k.t) / 1000;
+  if (dt < -1) { k.t = t; return; }   // 端末の時計が戻った
+  if (!(dt > 0)) return;
+  k.t = t;
+  if (a != null && Number.isFinite(a) && dt < 0.5) {
+    k.v += (a - k.b) * dt;
+    const n00 = k.p00 - 2 * dt * k.p01 + dt * dt * k.p11 + C.KF.QA * dt;
+    k.p01 -= dt * k.p11; k.p00 = n00;
+  } else k.p00 += C.KF.QW * Math.min(dt, 60);
+  k.p11 += C.KF.QB * Math.min(dt, 600);
+}
+function kfUpdate(z, sg, t) {
+  const k = R.kf;
+  if (!k || !(k.p00 < 100)) { R.kf = { v: z, b: k ? k.b : 0, p00: sg * sg, p01: 0, p11: C.KF.B0 * C.KF.B0, t, rej: 0 }; return; }
+  const S = k.p00 + sg * sg, y = z - k.v;
+  if (Math.abs(y) > 5 * Math.sqrt(S) && Math.abs(y) > 2 && k.rej < 3) { k.rej++; return; }
+  k.rej = 0;
+  const K0 = k.p00 / S, K1 = k.p01 / S;
+  k.v += K0 * y; k.b += K1 * y;
+  const n11 = k.p11 - K1 * k.p01, n01 = k.p01 - K0 * k.p01;
+  k.p00 -= K0 * k.p00; k.p01 = n01; k.p11 = n11;
+}
 
 function onMotion(e) {
   const ig = e.accelerationIncludingGravity;
@@ -116,6 +151,50 @@ function onMotion(e) {
   if (now - b.t0 >= 100) { flushBin(now); R.bin = null; }
 }
 
+// 前後の向きを捨てて推定し直す（持ち替えの回転が分からなかったとき）
+function resetAxes(t, t0, gNew) {
+  const gm = R.igLP ? C.norm(R.igLP) : C.G0;
+  R.igLP = C.mul(gNew, gm); R.igSlow = C.mul(gNew, gm);   // 遅れている重力の平均も新しい向きに置き直す（2 回目のリセットを防ぐ）
+  R.gRef = gNew; R.est.reset(); R.hLP = null; R.poseOff = 0; R.resets++; R.hBuf = []; R.fx = null;
+  if (R.gy) R.gy.forEach(g => { g.bias = 0; g.buf = []; });
+  if (R.rec && R.sess) R.sess.rot.push([t0 - R.sess.start, t - R.sess.start, 0]);
+  toast('スマホの向きが変わったので前後の向きを推定し直します');
+}
+// 持ち替えの回転 Q（古い端末座標 → 新しい端末座標）が分かったとき：今までの推定を回して引き継ぐ
+function applyRot(Q, t, t0, g1) {
+  R.est.rotate(Q);
+  R.gRef = C.unit(C.mv(Q, R.gRef));
+  const gm = R.igLP ? C.norm(R.igLP) : C.G0;
+  R.igLP = C.mul(g1, gm); R.igSlow = C.mul(g1, gm);   // 持ち替え後の静止中の重力
+  R.hBuf = R.hBuf.map(o => ({ t: o.t, h: C.mv(Q, o.h), hF: C.mv(Q, o.hF) }));
+  if (R.fPrev) R.fPrev = C.mv(Q, R.fPrev);
+  if (R.hLP) R.hLP = C.mv(Q, R.hLP);
+  if (R.gy) R.gy.forEach(g => { g.bias = 0; g.buf = []; });
+  R.poseOff = 0; R.rotN++;
+  if (R.rec && R.sess) R.sess.rot.push([t0 - R.sess.start, t - R.sess.start, 1, ...Q.map(x => Math.round(x * 1e5) / 1e5)]);
+}
+// 速い回転（持ち替え）が終わったとき：4 通りの軸の対応のうち、重力の向きの変わり方と合うものを選ぶ
+function endBurst(t) {
+  const B = R.burst; R.burst = null;
+  const g1 = C.unit(C.norm(B.gq) > 0 ? B.gq : B.gLast || R.igLP);   // 静かな時間が無く打ち切ったときは最後の値
+  const th = C.rotAngle(B.Q[0]) / C.D2R;   // どの対応でも回転の大きさは同じ
+  if (th < 8) return;   // 小さい動きは気にしない
+  const err = B.Q.map(Q => Math.acos(Math.max(-1, Math.min(1, C.dot(C.unit(C.mv(Q, B.g0)), g1)))) / C.D2R);
+  let best = 0; for (let k = 1; k < 4; k++) if (err[k] < err[best]) best = k;
+  const second = Math.min(...err.filter((_, k) => k !== best));
+  const clear = err[best] < 12 && second > Math.max(25, 2 * err[best]);
+  if (clear && th >= 20) {
+    devInfo.gVotes[best]++;
+    const others = devInfo.gVotes.reduce((s, x, k) => s + (k === best ? 0 : x), 0);
+    if (devInfo.gVotes[best] >= 2 && devInfo.gVotes[best] > 2 * others) devInfo.gmap = best;
+    saveDev();
+  }
+  let k = devInfo.gmap >= 0 ? devInfo.gmap : clear ? best : -1;
+  if (k >= 0 && err[k] > 25) k = -1;   // 覚えた対応と合わない
+  if (k >= 0) applyRot(B.Q[k], t, B.t0, g1);
+  else if (th >= 20) resetAxes(t, B.t0, g1);
+}
+
 function flushBin(now) {
   const b = R.bin;
   const ig = C.mul(b.ig, 1 / b.n);
@@ -124,13 +203,38 @@ function flushBin(now) {
   const t = b.t0 + 50;
   const dt = R.lastBinT ? Math.min(1, (t - R.lastBinT) / 1000) : 0.1;
   R.lastBinT = t;
-  R.igLP = C.lpv(R.igLP, ig, dt, 1.0);
-  R.igSlow = C.lpv(R.igSlow, ig, dt, 3.0);
+  // ---- スマホの持ち替え（速い回転）をジャイロでとらえる ----
+  // 列車の向きの変わり方は速くても数 °/s なので、15 °/s を超える回転は「スマホが動いた」とみなす
+  let wv = null;
+  if (b.nw) { const m = C.mul(b.w2, 1 / b.nw); wv = [0, 1, 2, 3].map(k => C.gyroVec(k, m[0], m[1], m[2])); }
+  const rate = wv ? C.norm(wv[0]) : 0;
+  // 手で持っているときの揺れ（ジャイロの雑音の大きさ）を覚えて、しきい値をそれに合わせる
+  if (wv && !R.burst) { R.wNoise = C.lp(R.wNoise, Math.min(rate, 30), dt, 5); R.wNoiseN++; }
+  const wN = Number.isFinite(R.wNoise) ? R.wNoise : 0;
+  const turned = R.wHist.reduce((s, h) => s + C.norm(h.w[0]) * h.dt, 0) + rate * dt;   // 直近 0.5 秒で回った角度（°）
+  if (!R.burst && R.wNoiseN >= 20 && rate > Math.max(15, 4 * wN) && turned > 10) {   // 揺れの大きさを 2 秒覚えてから
+    // 直前の少し遅い回転（動き始め）も含める
+    const Q = [0, 1, 2, 3].map(() => C.I3());
+    for (const h of R.wHist) if (C.norm(h.w[0]) > 3) for (let k = 0; k < 4; k++) Q[k] = C.mm(C.rodrigues(C.mul(h.w[k], -C.D2R * h.dt)), Q[k]);
+    R.burst = { t0: t - 50 - (R.wHist.length ? 100 * R.wHist.length : 0), Q, g0: R.igLP ? C.unit(R.igLP) : C.unit(ig), quiet: 0, gq: [0, 0, 0] };
+  }
+  if (wv) { R.wHist.push({ w: wv, dt }); if (R.wHist.length > 4) R.wHist.shift(); }
+  if (R.burst) {
+    const B = R.burst;
+    if (wv) for (let k = 0; k < 4; k++) B.Q[k] = C.mm(C.rodrigues(C.mul(wv[k], -C.D2R * dt)), B.Q[k]);
+    B.gLast = ig;
+    if (rate < Math.max(4, 2 * wN)) { B.quiet += dt; B.gq = C.add(B.gq, ig); } else { B.quiet = 0; B.gq = [0, 0, 0]; }
+    if (B.quiet >= 0.4 || t - B.t0 > 15000) { endBurst(t); R.wHist = []; R.lonPrev = NaN; R.jerk = NaN; R.jHold = t + 2000; R.fx = null; }
+  }
+  const moving = !!R.burst;
+  if (!moving) { R.igLP = C.lpv(R.igLP, ig, dt, 1.0); R.igSlow = C.lpv(R.igSlow, ig, dt, 3.0); }
   const gH = C.unit(R.igLP), gS = C.unit(R.igSlow);
   if (!R.gRef) R.gRef = gS;
-  if (C.dot(gS, R.gRef) < Math.cos(25 * C.D2R)) {
+  if (moving) R.poseOff = 0;
+  else if (C.dot(gS, R.gRef) < Math.cos(25 * C.D2R)) {
+    // ジャイロが無い・とらえ損ねたときの持ち替え（重力の向きが 2 秒以上変わったまま）
     R.poseOff += dt;
-    if (R.poseOff > 2) { R.gRef = gS; R.est.reset(); R.poseOff = 0; R.resets++; R.hBuf = []; R.fx = null; if (R.gy) R.gy.forEach(g => { g.bias = 0; g.buf = []; }); toast('スマホの向きが変わったので前後の向きを推定し直します'); }
+    if (R.poseOff > 2) resetAxes(t, t - 2000, gH);
   } else {
     R.poseOff = 0;
     // 基準の重力方向は停車中（車体が水平）だけ少しずつ合わせる。走行中に合わせるとカーブの傾きを覚えてしまう
@@ -138,21 +242,28 @@ function flushBin(now) {
   }
   const hF = C.projH(ig, R.gRef);
   const hT = a ? C.projH(a, gH) : hF;
-  R.est.addH(hT);
-  R.hBuf.push({ t, h: hT, hF });
+  if (!moving) {
+    R.hLP = C.lpv(R.hLP, hT, dt, 1.0);
+    R.est.addH(R.hLP);   // 揺れを除いた（1 秒程度の）水平加速度で主成分
+    R.hBuf.push({ t, h: hT, hF });
+  }
+  if (R.hBuf.length && R.hBuf[0].t > t) R.hBuf = [];   // 端末の時計が戻った
   while (R.hBuf.length && t - R.hBuf[0].t > 8000) R.hBuf.shift();
-  const ax = R.est.solve(gH, R.gRef, settings);
+  const ax = R.est.solve(gH, R.gRef, axOpt());
   R.ax = ax;
   const lon = C.dot(hT, ax.f), lat = C.dot(hF, ax.l0);
   // 前後の向きが決まり直した（反転など）ときは、なめらかにつながず切り替える（ジャークに偽の山が出ないように）
-  if (R.fPrev && (C.dot(ax.f, R.fPrev) < 0.9 || ax.src !== R.srcPrev)) { R.lon = lon; R.lonPrev = NaN; R.jerk = NaN; R.jHold = t + 2000; R.fx = null; }
+  if (!moving && R.fPrev && (C.dot(ax.f, R.fPrev) < 0.9 || ax.src !== R.srcPrev)) { R.lon = lon; R.lonPrev = NaN; R.jerk = NaN; R.jHold = t + 2000; R.fx = null; }
   R.fPrev = ax.f; R.srcPrev = ax.src;
-  R.lon = C.lp(R.lon, lon, dt, 0.5);
-  R.lat = C.lp(R.lat, lat, dt, 0.5);
+  if (!moving) {
+    R.lon = C.lp(R.lon, lon, dt, 0.5);
+    R.lat = C.lp(R.lat, lat, dt, 0.5);
+  }
   R.vib = C.lp(R.vib, vr, dt, 1.0);
   // ジャーク（前後加速度の変わる速さ）
-  if (Number.isFinite(R.lonPrev) && ax.signed) R.jerk = C.lp(R.jerk, (R.lon - R.lonPrev) / dt, dt, 0.5); else if (!ax.signed) R.jerk = NaN;
-  R.lonPrev = R.lon;
+  if (moving) R.jerk = NaN;
+  else if (Number.isFinite(R.lonPrev) && ax.signed) R.jerk = C.lp(R.jerk, (R.lon - R.lonPrev) / dt, dt, 0.5); else if (!ax.signed) R.jerk = NaN;
+  R.lonPrev = moving ? NaN : R.lon;
   if (R.rec && ax.signed && t > R.jHold && curSpeed() > 1 && Number.isFinite(R.jerk) && !(Math.abs(R.jerk) <= R.jmax)) R.jmax = Math.abs(R.jerk);
   // ジャイロの鉛直軸まわりの回転（2 通りの軸の対応。停車中にゼロ点を合わせる）
   let yawRaw = null;
@@ -162,31 +273,32 @@ function flushBin(now) {
     if (!R.gy) R.gy = [0, 1].map(() => ({ bias: 0, y: NaN, buf: [], sxy: 0, sxx: 0, syy: 0, n: 0, sg: 1 }));
     const stopped = R.stopSince && t - R.stopSince > 3000 && R.lastGoodT && t - R.lastGoodT < 3000;
     R.gy.forEach((g, k) => {
-      if (stopped) g.bias = C.lp(g.bias, yawRaw[k], dt, 10);
+      if (stopped && !moving) g.bias = C.lp(g.bias, yawRaw[k], dt, 10);
       g.y = C.lp(g.y, yawRaw[k] - g.bias, dt, 0.5);
-      g.buf.push({ t, y: yawRaw[k] - g.bias });
+      if (!moving) g.buf.push({ t, y: yawRaw[k] - g.bias });
       while (g.buf.length && t - g.buf[0].t > 6000) g.buf.shift();
     });
-    R.yaw = R.gyroSel >= 0 ? R.gy[R.gyroSel].y * R.gy[R.gyroSel].sg : NaN;
+    R.yaw = R.gyroSel >= 0 && !moving ? R.gy[R.gyroSel].y * R.gy[R.gyroSel].sg : NaN;
   }
   // 乗り心地（ISO 2631-1）：前後・左右は Wd、上下は Wk。3 秒くらいの平均
   R.binHz = C.lp(R.binHz, 1 / Math.max(0.02, dt), dt, 5);
   if (!R.fx || Math.abs(R.fx.fs - R.binHz) / R.fx.fs > 0.15) {
     const f = Math.max(5, Math.round(R.binHz * 10) / 10); R.fx = C.isoFilter('d', f); R.fy = C.isoFilter('d', f);
   }
-  const hx = R.fx(lon), hy = R.fy(lat);
-  const c2 = hx * hx + hy * hy + (b.nk ? b.wk2 / b.nk : 0);
-  if (Number.isFinite(c2)) { R.cw2 = C.lp(R.cw2, c2, dt, 3); R.aw = Math.sqrt(R.cw2); }
-  // GPS が途切れたらセンサーで速度を推定（トンネル・地下）
-  // vInt は最後の GPS 速度からいつも積分しておき、GPS が途切れたときだけ表示に使う
-  const stale = !R.lastGoodT || t - R.lastGoodT > 4000;
-  if (ax.signed && Number.isFinite(R.vInt)) R.vInt = Math.max(0, R.vInt + lon * dt);
-  if (stale && ax.signed && Number.isFinite(R.vInt)) {
-    R.vEst = true;
-    if (R.rec) R.dist += R.vInt * dt;
-  } else if (stale) R.vEst = false;
+  if (!moving) {
+    const hx = R.fx(lon), hy = R.fy(lat);
+    const c2 = hx * hx + hy * hy + (b.nk ? b.wk2 / b.nk : 0);
+    if (Number.isFinite(c2)) { R.cw2 = C.lp(R.cw2, c2, dt, 3); R.aw = Math.sqrt(R.cw2); }
+  }
+  // 速度：前後の向きが決まっていればセンサーの加速度で予測（GPS が途切れたトンネル・地下でも続ける）
+  // 「前後を反転する」は表示だけ。速度の積分には反転前の向きを使う
+  kfPredict(t, ax.signed && !moving ? (settings.invLon ? -lon : lon) : null);
+  const stale = !R.lastGoodT || Date.now() - R.lastGoodT > 4000;
+  R.vEst = stale && !!R.kf && ax.signed && !moving && Number.isFinite(R.kf.v);
   if (R.rec) {
-    if (ax.signed) {
+    const vNow = curSpeed();
+    if (Number.isFinite(vNow)) R.dist += vNow * dt;
+    if (ax.signed && !moving) {
       if (!(R.lon <= R.amax)) R.amax = R.lon;
       if (!(-R.lon <= R.dmax)) R.dmax = -R.lon;
     }
@@ -217,55 +329,81 @@ function sealVz() {
 const jsonReplacer = (k, v) => ArrayBuffer.isView(v) ? Array.from(v) : v;
 
 function curSpeed() {
-  if (R.lastGoodT && Date.now() - R.lastGoodT <= 4000 && Number.isFinite(R.vG)) return R.vG;
-  if (R.vEst && Number.isFinite(R.vInt)) return R.vInt;
+  const k = R.kf;
+  if (!k || !Number.isFinite(k.v)) return NaN;
+  if ((R.lastGoodT && Date.now() - R.lastGoodT <= 4000) || R.vEst) return Math.max(0, k.v);
   return NaN;
 }
 
 function onPos(p) {
-  const c = p.coords, t = Date.now();
+  const c = p.coords, now = Date.now();
+  // 測位の時刻：端末の時計と大きくずれていなければ測位そのものの時刻を使う（通知の遅れで速度変化がぶれない）
+  const ts = p.timestamp;
+  if (Number.isFinite(ts) && R.lastTs != null && ts <= R.lastTs && ts > R.lastTs - 10000) return;   // 10 秒より大きく戻ったら端末の時計が直されたとみなす   // 同じ測位の繰り返し（キャッシュ）は使わない
+  if (Number.isFinite(ts)) R.lastTs = ts;
+  let t = Number.isFinite(ts) && Math.abs(ts - now) < 5000 ? ts : now;
+  if (R.lastFix && t < R.lastFix.t - 10000) { R.gpsBuf = []; R.crsBuf = []; R.posHist = []; R.lastPos = null; }   // 時計が戻った：古い測位と比べない
+  else if (R.lastFix && t <= R.lastFix.t) t = R.lastFix.t + 1;   // 時刻の基準が切り替わっても前後しないように
   const spdOk = c.speed != null && Number.isFinite(c.speed) && c.speed >= 0;
   const hdgOk = c.heading != null && Number.isFinite(c.heading) && c.heading >= 0;
   const fix = { t, lat: c.latitude, lon: c.longitude, acc: c.accuracy, spd: spdOk ? c.speed : null, hdg: hdgOk ? c.heading : null };
   if (R.rec) R.sess.gps.push([t - R.sess.start, Math.round(c.latitude * 1e7) / 1e7, Math.round(c.longitude * 1e7) / 1e7,
     Math.round(c.accuracy * 10) / 10, spdOk ? Math.round(c.speed * 100) / 100 : -1, hdgOk ? Math.round(c.heading * 10) / 10 : -1,
     c.altitude != null ? Math.round(c.altitude * 10) / 10 : null]);
-  const prev = R.lastFix;
-  let v = fix.spd;
-  if (v == null && prev) {
-    const dt = (t - prev.t) / 1000;
-    if (dt > 0.5 && dt < 6 && fix.acc < 30 && prev.acc < 30) v = C.hav(prev.lat, prev.lon, fix.lat, fix.lon) / dt;
-  }
-  if (fix.acc > 50) v = null;
-  if (v != null && Number.isFinite(R.vG) && R.gpsBuf.length) {
-    const last = R.gpsBuf[R.gpsBuf.length - 1];
-    if (Math.abs(v - last.v) / Math.max(0.5, (t - last.t) / 1000) > 4) v = null;
-  }
   R.lastFix = fix;
+  // 位置の跳び（ビル街・駅構内のマルチパス）：速度に見合わないほど離れた位置は使わない。4 回続いたら新しい位置を信じる
+  const gp = R.lastPos;
+  let pOk = fix.acc <= 50;
+  if (pOk && gp && (t - gp.t) / 1000 < 30 && C.posJump(C.hav(gp.lat, gp.lon, fix.lat, fix.lon), (t - gp.t) / 1000, R.vG, fix.acc, gp.acc)) {
+    R.jumpN++; if (R.jumpN < 4) pOk = false;
+  }
+  if (pOk) {
+    R.lastPos = { t, lat: fix.lat, lon: fix.lon, acc: fix.acc }; R.jumpN = 0;
+    R.posHist.push(R.lastPos);
+    while (R.posHist.length && t - R.posHist[0].t > 8000) R.posHist.shift();
+  }
+  // 速度：ドップラー速度（正確）を優先。無ければ 2〜6 秒前の位置との距離から
+  let v = fix.spd != null && fix.acc <= 80 ? fix.spd : null, sg = v != null ? C.sigDoppler(fix.acc) : NaN;
+  if (v == null && pOk && fix.acc < 30) {
+    for (let q = R.posHist.length - 2; q >= 0; q--) {
+      const o = R.posHist[q], dtp = (t - o.t) / 1000;
+      if (dtp > 6) break;
+      if (dtp >= 2 && o.acc < 30) { v = C.hav(o.lat, o.lon, fix.lat, fix.lon) / dtp; sg = Math.max(0.5, 1.4 * Math.hypot(fix.acc, o.acc) / dtp / 2); break; }
+    }
+  }
+  if (v != null && R.gpsBuf.length) {
+    const last = R.gpsBuf[R.gpsBuf.length - 1];
+    if (Math.abs(v - last.v) - 2 * Math.hypot(sg, last.sg) > 4 * Math.max(0.5, (t - last.t) / 1000)) v = null;
+  }
   if (v == null) return;
-  if (R.rec && R.gpsBuf.length) {
+  if (R.rec && (!R.motionOK || now - R.lastBinT > 2000) && R.gpsBuf.length) {   // 動きのセンサーが無い・止まっている間は GPS の点で距離を足す
     const last = R.gpsBuf[R.gpsBuf.length - 1];
     const dt = (t - last.t) / 1000;
-    if (!R.vEst && dt < 10) R.dist += (v + last.v) / 2 * dt;
+    if (dt < 10) R.dist += (v + last.v) / 2 * dt;
   }
-  R.vG = v; R.vInt = v; R.vEst = false; R.lastGoodT = t;
-  if (v < 0.5) { if (!R.stopSince) R.stopSince = t; } else R.stopSince = 0;
+  kfPredict(now, null);
+  kfUpdate(v, sg, now);
+  R.vG = v; R.vEst = false; R.lastGoodT = now;
+  if (v < 0.5) { if (!R.stopSince) R.stopSince = now; } else R.stopSince = 0;
   if (R.rec && v > R.vmax) R.vmax = v;
-  R.gpsBuf.push({ t, v });
+  R.gpsBuf.push({ t, v, sg });
   while (R.gpsBuf.length && t - R.gpsBuf[0].t > 4000) R.gpsBuf.shift();
-  // GPS 加速度と前後の向きの学習
+  // GPS 加速度（速度の誤差で重み付けした回帰）と前後の向きの学習
   if (R.gpsBuf.length >= 3 && t - R.gpsBuf[0].t >= 1500) {
-    R.aG = C.slope(R.gpsBuf.map(o => o.t / 1000), R.gpsBuf.map(o => o.v));
+    R.aG = C.wslope(R.gpsBuf.map(o => o.t / 1000), R.gpsBuf.map(o => o.v), R.gpsBuf.map(o => 1 / (o.sg * o.sg)));
   } else R.aG = NaN;
-  const hs = R.hBuf.filter(o => o.t >= t - 4000);
+  const hs = R.burst ? [] : R.hBuf.filter(o => o.t >= t - 4000 && o.t <= t + 500);
   const hm = hs.length >= 10 ? C.mul(hs.reduce((s, o) => C.add(s, o.h), [0, 0, 0]), 1 / hs.length) : null;
   const hmF = hs.length >= 10 ? C.mul(hs.reduce((s, o) => C.add(s, o.hF), [0, 0, 0]), 1 / hs.length) : null;
   if (hm && Number.isFinite(R.aG)) R.est.addPair(R.aG, hm);
-  // 進行方位の変化 → 曲線
+  // 進行方位の変化 → 曲線（ドップラーの方位を優先。無ければ十分離れた 2 点の方位）
   let crs = null;
   if (v > 3) {
     if (fix.hdg != null) crs = fix.hdg;
-    else if (prev && C.hav(prev.lat, prev.lon, fix.lat, fix.lon) > 8) crs = C.bearing(prev.lat, prev.lon, fix.lat, fix.lon);
+    else if (pOk) for (let q = R.posHist.length - 2; q >= 0; q--) {
+      const o = R.posHist[q]; if (t - o.t > 6000) break;
+      if (C.hav(o.lat, o.lon, fix.lat, fix.lon) > Math.max(10, 1.5 * (o.acc + fix.acc))) { crs = C.bearing(o.lat, o.lon, fix.lat, fix.lon); break; }
+    }
   }
   if (crs != null) {
     const lastC = R.crsBuf[R.crsBuf.length - 1];
@@ -276,6 +414,13 @@ function onPos(p) {
   while (R.crsBuf.length && t - R.crsBuf[0].t > 6000) R.crsBuf.shift();
   R.omega = R.crsBuf.length >= 3 && t - R.crsBuf[0].t >= 2000 ? C.slope(R.crsBuf.map(o => o.t / 1000), R.crsBuf.map(o => o.u)) : NaN;
   if (hm && Number.isFinite(R.omega) && v > 5) R.est.addLat(v * R.omega * C.D2R, hm, hmF);
+  // 加速度の符号（端末ごと）を覚える：前後（GPS の速度変化）とカーブの両方がはっきりしたとき、30 秒に 1 回まで
+  if (R.hasLin && R.ax && Math.abs(R.ax.sgnObs) > 0.8 && R.est.W >= 3 && R.est.LW >= 3 && now - R.sgnT > 30000) {
+    R.sgnT = now;
+    devInfo.sgnE = Math.max(-10, Math.min(10, devInfo.sgnE + Math.sign(R.ax.sgnObs)));
+    if (Math.abs(devInfo.sgnE) >= 3) devInfo.sgn = Math.sign(devInfo.sgnE);
+    saveDev();
+  }
   // ジャイロ：2 通りの軸の対応のうち GPS の方位の変化とよく合う方を使う（右回り＝＋に符号もそろえる）
   if (R.gy && Number.isFinite(R.omega) && v > 5) {
     let best = -1, bestR = 0;
@@ -314,7 +459,7 @@ async function start() {
   if (!window.isSecureContext) toast('https で開いていないためセンサーが使えない場合があります', 6000);
   resetLive();
   const t0 = Date.now();
-  R.sess = { id: 'S' + t0, v: 2, name: '', start: t0, status: 'recording', gps: [], m: [], vz: [], marks: [], ua: navigator.userAgent, settings: Object.assign({}, settings) };
+  R.sess = { id: 'S' + t0, v: 3, name: '', start: t0, status: 'recording', gps: [], m: [], vz: [], rot: [], marks: [], ua: navigator.userAgent, settings: Object.assign({}, settings), dev: { sgn: devInfo.sgn, gmap: devInfo.gmap } };
   R.rec = true;
   window.addEventListener('devicemotion', onMotion);
   if ('geolocation' in navigator) R.watchId = navigator.geolocation.watchPosition(onPos, onPosErr, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
@@ -358,12 +503,13 @@ async function stop() {
   sealVz();
   s.status = 'done';
   s.end = Date.now();
+  s.dev = { sgn: devInfo.sgn, gmap: devInfo.gmap };   // 計測中に覚えた値
   $('#btnStart').innerHTML = '<svg class="i" width="1em" height="1em" aria-hidden="true"><use href="#i-play"/></svg>計測開始';
   $('#btnStart').classList.remove('stop');
   $('#btnMark').disabled = true;
   $('#chipRec').classList.add('hide');
   if (s.gps.length < 2 && s.m.length < 20) { toast('データが少ないため保存しませんでした'); if (DB.db) await DB.del(s.id).catch(() => {}); return; }
-  const A = C.analyze(s, settings);
+  const A = C.analyze(s, axOpt());
   s.sum = { dist: A.stats.dist, vmax: A.stats.vmax };
   if (!s.name) s.name = defaultName(s);
   try { if (!DB.db) throw new Error('保存領域なし'); await DB.put(s); } catch (e) {
@@ -444,8 +590,12 @@ function renderLive() {
     ['最大加速', fmtAcc(R.amax, false), accUnit()], ['最大減速', fmtAcc(R.dmax, false), accUnit()], ['最大ジャーク', fmt(R.jmax, 2), 'm/s³'],
   ]);
   let an = '';
-  if (R.rec && R.ax) {
-    an = R.ax.src === 'gps' ? '前後の向き：GPS と照合して決定済み' : R.ax.src === 'manual' ? '前後の向き：設定で指定' : '前後の向き：推定中（発車・停車を待っています）';
+  if (R.rec && R.burst) an = 'スマホが動いています（止まったら向きを引き継ぎます）';
+  else if (R.rec && R.ax) {
+    const SRC = { gps: 'GPS の速度変化から自動で決定', 'gps+curve': 'GPS の速度変化とカーブから自動で決定', curve: 'カーブの向きから自動で決定', manual: '設定で指定',
+      curveAxis: '軸はカーブから分かりました。前後は発車・停車を待っています', pca: '推定中（発車・停車・カーブを待っています）' };
+    const dir = R.ax.signed ? C.describeDir(R.ax.fRaw, devInfo.sgn) : '';
+    an = '前後の向き：' + (SRC[R.ax.src] || R.ax.src) + (dir ? `（進行方向＝${dir}）` : '') + (R.rotN ? `・持ち替え ${R.rotN} 回をジャイロで引き継ぎ` : '');
     if (!R.hasLin && R.motionOK) an += '／重力を除いた加速度が無い端末のため体感値を表示';
   }
   $('#axisNote').textContent = an;
@@ -620,7 +770,7 @@ let rafPending = false;
 function renderGraphSoon() { if (rafPending) return; rafPending = true; requestAnimationFrame(() => { rafPending = false; renderGraph(); }); }
 function reanalyze() {
   if (!V.sess) return;
-  setA(C.analyze(V.sess, settings));
+  setA(C.analyze(V.sess, axOpt()));
   renderGraph(); renderSections();
 }
 
@@ -664,7 +814,7 @@ function renderGraph() {
     ['平均速度（走行中）', fmt(S.vavg * 3.6, 1), 'km/h'], ['最大加速度', fmtAcc(S.amax, false), accUnit()], ['最大減速度', fmtAcc(S.dmax, false), accUnit()],
     ['最大横加速度', fmt(S.latMax, 2), 'm/s²'], ['上下振動 RMS', fmt(S.vibRms, 2), 'm/s²'], ['駅間の数', S.nSec, ''],
     ['最大ジャーク', fmt(S.jerkMax, 2), 'm/s³'], [A.hasVz ? '乗り心地（走行中）' : '乗り心地（前後・左右のみ）', fmt(S.aw, 2), 'm/s² ' + C.comfortLevel(S.aw)], ['最小曲線半径（ジャイロ）', Number.isFinite(S.rgMin) ? Math.round(S.rgMin) : '--', 'm'],
-  ]) + `<div class="full sub">${!A.hasM ? 'センサーの記録が無いため、加速度は GPS から計算しています。' : unsigned ? '⚠ 一部の時間は前後の向きが決まっていません（発車・停車が足りない）。設定で向きを指定するとはっきりします。' : '前後の向きは GPS の速度変化と照合して決めています。'}</div>`;
+  ]) + `<div class="full sub">${!A.hasM ? 'センサーの記録が無いため、加速度は GPS から計算しています。' : unsigned ? '⚠ 一部の時間は前後の向きが決まっていません（発車・停車・カーブが足りない）。設定で向きを指定するとはっきりします。' : '前後の向きは GPS の速度変化とカーブから自動で決めています' + (ai.length > 1 ? `（持ち替えなどで ${ai.length} 区切り）` : '') + (ai.some(a => a.dir) ? (new Set(ai.map(a => a.dir)).size === 1 ? `。進行方向＝${ai[0].dir}` : '。スマホの向きは区切りごとに異なります') : '') + '。'}</div>`;
   updateReadout();
 }
 
@@ -694,7 +844,7 @@ function drawMap() {
   const [x0, x1] = xRange();
   // 表示範囲の GPS 点
   const tOf = V.xMode === 'd' ? (j => A.dist[Math.min(A.n - 1, C.lowerBound(A.t, P.t[j]))] / 1000) : (j => P.t[j]);
-  const idx = []; for (let j = 0; j < P.n; j++) { const xx = tOf(j); if (xx >= x0 && xx <= x1) idx.push(j); }
+  const idx = []; for (let j = 0; j < P.n; j++) { const xx = tOf(j); if (xx >= x0 && xx <= x1 && Number.isFinite(P.lat[j]) && Number.isFinite(P.lon[j])) idx.push(j); }
   if (idx.length < 2) return;
   let la0 = Infinity, la1 = -Infinity, lo0 = Infinity, lo1 = -Infinity;
   for (const j of idx) { la0 = Math.min(la0, P.lat[j]); la1 = Math.max(la1, P.lat[j]); lo0 = Math.min(lo0, P.lon[j]); lo1 = Math.max(lo1, P.lon[j]); }
@@ -815,7 +965,7 @@ async function renderHist() {
       if (ready) { prepared.delete(key); ev.target.textContent = a.toUpperCase(); shareOrDownload(ready.name, ready.blob); return; }
       ev.target.textContent = '準備中…';
       const s = await DB.get(id);
-      const blob = a === 'csv' ? new Blob([C.toCSV(C.analyze(s, settings))], { type: 'text/csv' }) : new Blob([JSON.stringify(s, jsonReplacer)], { type: 'application/json' });
+      const blob = a === 'csv' ? new Blob([C.toCSV(C.analyze(s, axOpt()))], { type: 'text/csv' }) : new Blob([JSON.stringify(s, jsonReplacer)], { type: 'application/json' });
       const name = fileBase(s) + '.' + a;
       if (navigator.canShare && navigator.canShare({ files: [new File([blob], name, { type: blob.type })] })) {
         // iPhone は「押してすぐ」でないと共有画面が出ないので、準備してからもう一度押してもらう
@@ -869,7 +1019,7 @@ async function importSession(s, many) {
     if (R.rec && R.sess && R.sess.id === s.id) return 'live';
     if (await DB.get(s.id) && (many || !confirm('同じ記録がすでにあります。上書きしますか？'))) return 'skip';
     s.marks = s.marks || []; s.status = 'done';
-    if (!s.sum) { const A = C.analyze(s, settings); s.sum = { dist: A.stats.dist, vmax: A.stats.vmax }; }
+    if (!s.sum) { const A = C.analyze(s, axOpt()); s.sum = { dist: A.stats.dist, vmax: A.stats.vmax }; }
     await DB.put(s); return 'ok';
   } catch (e) { return (e && e.message) || 'ng'; }
 }
@@ -914,7 +1064,7 @@ function showTab(name) {
   $$('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + name));
   $$('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
   window.scrollTo(0, 0);
-  if (name === 'graph') { if (R.rec && (!V.sess || V.sess.id === R.sess.id)) { V.sess = R.sess; setA(C.analyze(R.sess, settings)); renderSections(); } renderGraph(); }
+  if (name === 'graph') { if (R.rec && (!V.sess || V.sess.id === R.sess.id)) { V.sess = R.sess; setA(C.analyze(R.sess, axOpt())); renderSections(); } renderGraph(); }
   if (name === 'sec') renderSections();
   if (name === 'hist') renderHist();
 }
@@ -936,7 +1086,7 @@ async function init() {
   try {
     for (const m of await DB.list()) if (m.status === 'recording') {
       const s = await DB.get(m.id); s.status = 'interrupted';
-      try { const A = C.analyze(s, settings); s.sum = { dist: A.stats.dist, vmax: A.stats.vmax }; } catch (e) { }
+      try { const A = C.analyze(s, axOpt()); s.sum = { dist: A.stats.dist, vmax: A.stats.vmax }; } catch (e) { }
       if (!s.name) s.name = defaultName(s);
       await DB.put(s);
     }
@@ -984,11 +1134,11 @@ async function init() {
   bindSettings();
   window.addEventListener('resize', () => { if ($('#tab-graph').classList.contains('active')) renderGraphSoon(); });
   setInterval(() => { if ($('#tab-live').classList.contains('active')) renderLive(); }, 200);
-  setInterval(() => { if (R.rec && V.sess && R.sess && V.sess.id === R.sess.id && $('#tab-graph').classList.contains('active')) { setA(C.analyze(R.sess, settings)); renderGraph(); } }, 30000);
+  setInterval(() => { if (R.rec && V.sess && R.sess && V.sess.id === R.sess.id && $('#tab-graph').classList.contains('active')) { setA(C.analyze(R.sess, axOpt())); renderGraph(); } }, 30000);
   window.addEventListener('beforeunload', e => { if (R.rec) { saveNow(); e.preventDefault(); e.returnValue = ''; } });
   renderLive(); renderHist(); renderSections();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
   $('#ver').textContent = 'v' + APP_VERSION;
 }
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 init();

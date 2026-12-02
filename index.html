@@ -106,7 +106,7 @@
       <select name="gauge"><option value="1067">1067 mm（在来線）</option><option value="1435">1435 mm（新幹線・私鉄の一部）</option><option value="1372">1372 mm（京王など）</option></select></label>
     <h3>前後の向き</h3>
     <label>スマホの置き方
-      <select name="axisMode"><option value="auto">自動（GPS の速度変化から決める）</option><option value="top">スマホの上端が進行方向</option><option value="bottom">スマホの下端が進行方向</option><option value="right">スマホの右側が進行方向</option><option value="left">スマホの左側が進行方向</option></select></label>
+      <select name="axisMode"><option value="auto">自動（GPS の速度変化・カーブ・ジャイロから決める）</option><option value="top">スマホの上端が進行方向</option><option value="bottom">スマホの下端が進行方向</option><option value="right">スマホの右側が進行方向</option><option value="left">スマホの左側が進行方向</option></select></label>
     <label class="chk"><input type="checkbox" name="invLon"> 前後を反転する</label>
     <label class="chk"><input type="checkbox" name="invLat"> 左右を反転する</label>
     <p class="sub">設定を変えると、開いている記録も計算し直します。</p>
@@ -116,9 +116,9 @@
     <ol>
       <li>スマホを窓枠・テーブル・ひざの上などに置くか、手で持ってなるべく動かさない（向きは自由）。</li>
       <li>「計測開始」を押し、位置情報と（iPhone は）動きのセンサーを許可する。</li>
-      <li>発車・停車を 1〜2 回すると、GPS の速度変化と照合して前後の向きが自動で決まる（それまで前後加速度は「±」で表示）。</li>
-      <li>途中でスマホを持ち替えると、向きを決め直す。</li>
-      <li>トンネル・地下で GPS が届かないときは、センサーの加速度を積分した推定速度（橙色）になる。</li>
+      <li>前後・左右の向きは自動で決まる。発車・停車（GPS の速度変化）があれば決まり、カーブ（GPS の向きの変化）も合わせて精度を上げる（決まるまで前後加速度は「±」で表示）。発車・停車とカーブを何度か経験するとその端末の加速度の向きの癖を覚え、以後は走行中に計測を始めてもカーブだけで前後が決まり、計測画面の下に「進行方向＝スマホの上端」などと出る。</li>
+      <li>途中でスマホを持ち替えても、ジャイロで回した角度が分かれば向きをそのまま引き継ぐ。分からないとき（ジャイロが無い端末など）は決め直す。</li>
+      <li>速度は GPS の速度とセンサーの前後加速度を合わせて（カルマンフィルタ）なめらかにしている。位置が跳んだ GPS や、あり得ない速度の変化は捨てる。トンネル・地下で GPS が届かないときは、センサーで続けた推定速度（橙色）になる。</li>
       <li>画面はつけたまま使う。スリープすると GPS もセンサーも止まる。対応する端末では自動で画面を消さないようにするが、iPhone は念のため「設定 → 画面表示と明るさ → 自動ロック → なし」にしておく。</li>
       <li>「マーク」で駅などの印を付けられる。終わったら「計測停止」→ グラフ・区間で分析。CSV で Excel にも出せる。</li>
     </ol>
