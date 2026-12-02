@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0f1720">
+<meta name="theme-color" content="#f3f5f8">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="乗車アナライザー">
 <meta name="description" content="電車に乗りながら速度・加速度・横揺れ・曲線半径を測って分析するアプリ">
 <link rel="manifest" href="manifest.webmanifest">
@@ -16,8 +16,18 @@
 <title>鉄道乗車アナライザー</title>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-live" viewBox="0 0 24 24"><path d="M3.3 19a10 10 0 1 1 17.4 0"/><path d="M12 14l4.5-4.5"/><circle cx="12" cy="14" r="1.2"/></symbol>
+  <symbol id="i-graph" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 15l4-5 4 3 5-7"/></symbol>
+  <symbol id="i-sec" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="14" rx="3"/><path d="M5 10h14"/><path d="M9 21l1.5-4M15 21l-1.5-4"/><path d="M8.5 13.5h.01M15.5 13.5h.01"/></symbol>
+  <symbol id="i-hist" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 2.6-6.4L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-set" viewBox="0 0 24 24"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5l12 7.5-12 7.5z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s-7-6.2-7-12a7 7 0 0 1 14 0c0 5.8-7 12-7 12z"/><circle cx="12" cy="9" r="2.5"/></symbol>
+</svg>
 <header id="top">
-  <div class="brand">乗車アナライザー</div>
+  <div class="brand"><span class="logo"><svg class="i"><use href="#i-sec"/></svg></span>乗車アナライザー</div>
   <div class="chips"><span id="chipGps" class="chip">GPS —</span><span id="chipSen" class="chip">センサー —</span><span id="chipRec" class="chip rec hide">● 0:00</span></div>
 </header>
 
@@ -25,6 +35,7 @@
 <!-- 計測 -->
 <section id="tab-live" class="tab active">
   <div class="card speed">
+    <div class="ttl">現在の速度</div>
     <div class="spdrow"><span id="spd" class="spd">--.-</span><span class="unit">km/h</span></div>
     <div id="spdNote" class="sub"></div>
   </div>
@@ -44,8 +55,8 @@
   <div class="card stats" id="liveStats"></div>
   <div class="sub center" id="axisNote"></div>
   <div class="actions">
-    <button id="btnStart" class="big primary">▶ 計測開始</button>
-    <button id="btnMark" class="big" disabled>📍 マーク</button>
+    <button id="btnStart" class="big primary"><svg class="i"><use href="#i-play"/></svg>計測開始</button>
+    <button id="btnMark" class="big" disabled><svg class="i"><use href="#i-pin"/></svg>マーク</button>
   </div>
 </section>
 
@@ -118,11 +129,11 @@
 </main>
 
 <nav id="nav">
-  <button data-tab="live" class="on"><span>⏱</span>計測</button>
-  <button data-tab="graph"><span>📈</span>グラフ</button>
-  <button data-tab="sec"><span>🚉</span>区間</button>
-  <button data-tab="hist"><span>🗂</span>履歴</button>
-  <button data-tab="set"><span>⚙</span>設定</button>
+  <button data-tab="live" class="on"><svg class="i"><use href="#i-live"/></svg>計測</button>
+  <button data-tab="graph"><svg class="i"><use href="#i-graph"/></svg>グラフ</button>
+  <button data-tab="sec"><svg class="i"><use href="#i-sec"/></svg>区間</button>
+  <button data-tab="hist"><svg class="i"><use href="#i-hist"/></svg>履歴</button>
+  <button data-tab="set"><svg class="i"><use href="#i-set"/></svg>設定</button>
 </nav>
 <div id="toast"></div>
 <script src="core.js"></script>

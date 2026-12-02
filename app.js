@@ -250,7 +250,7 @@ async function start() {
   requestWake();
   R.saveTimer = setInterval(saveNow, 60000);
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  $('#btnStart').textContent = '■ 計測停止';
+  $('#btnStart').innerHTML = '<svg class="i"><use href="#i-stop"/></svg>計測停止';
   $('#btnStart').classList.add('stop');
   $('#btnMark').disabled = false;
   $('#chipRec').classList.remove('hide');
@@ -285,7 +285,7 @@ async function stop() {
   R.wake = null;
   s.status = 'done';
   s.end = Date.now();
-  $('#btnStart').textContent = '▶ 計測開始';
+  $('#btnStart').innerHTML = '<svg class="i"><use href="#i-play"/></svg>計測開始';
   $('#btnStart').classList.remove('stop');
   $('#btnMark').disabled = true;
   $('#chipRec').classList.add('hide');
@@ -601,7 +601,7 @@ function drawMap() {
     ctx.beginPath(); ctx.moveTo(X(P.lon[a]), Y(P.lat[a])); ctx.lineTo(X(P.lon[b]), Y(P.lat[b])); ctx.stroke();
   }
   const dot = (j, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(X(P.lon[j]), Y(P.lat[j]), 5, 0, Math.PI * 2); ctx.fill(); };
-  dot(idx[0], '#2ecc71'); dot(idx[idx.length - 1], '#e74c3c');
+  dot(idx[0], css('--pos')); dot(idx[idx.length - 1], css('--neg'));
   if (V.cursor != null) {
     const t = V.xMode === 'd' ? A.t[Math.min(A.n - 1, C.lowerBound(V.cache.d, V.cursor))] : V.cursor;
     const j = Math.min(P.n - 1, C.lowerBound(P.t, t));
@@ -788,5 +788,5 @@ async function init() {
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
   $('#ver').textContent = 'v' + APP_VERSION;
 }
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 init();

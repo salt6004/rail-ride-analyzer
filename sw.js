@@ -1,5 +1,5 @@
 // オフラインでも開けるようにする。保存した版をすぐ返し、裏で新しい版を取ってきて次回から使う
-const CACHE = 'rra-v1.1.0';
+const CACHE = 'rra-v1.2.0';
 const FILES = ['./', './index.html', './style.css', './core.js', './app.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => {
