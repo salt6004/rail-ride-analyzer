@@ -1,7 +1,7 @@
 :root {
-  --bg: #f3f5f8; --card: #ffffff; --fg: #121826; --fg2: #3b4454; --muted: #6b7585; --grid: #eceff3; --line: #e2e6ec;
+  --bg: #f3f5f8; --card: #ffffff; --fg: #121826; --fg2: #3b4454; --muted: #6b7585; --grid: #e1e5eb; --line: #e2e6ec;
   --soft: #f1f3f7; --soft2: #e8ecf2;
-  --c1: #2b59c3; --c2: #0f9d8a; --c3: #a3abb7; --c4: #e0901f; --c5: #7b5bd6; --c6: #2e9e5b;
+  --c1: #2b59c3; --c2: #0f9d8a; --c3: #7d8696; --c4: #e0901f; --c5: #7b5bd6; --c6: #2e9e5b;
   --accent: #2b59c3; --accent-soft: #e9effb; --pos: #1f9d55; --neg: #d64545; --rec: #e5484d;
   --shadow: 0 1px 2px rgba(16, 24, 40, .04), 0 2px 8px rgba(16, 24, 40, .05);
   --radius: 16px;
@@ -38,7 +38,7 @@ main { max-width: 920px; margin: 0 auto; padding: 12px; }
 .speed .ttl { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .08em; }
 .spdrow { display: flex; align-items: baseline; justify-content: center; gap: 6px; }
 .spd { font-size: 84px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.04em; line-height: 1.02; color: var(--fg); }
-.spd.est { color: var(--c4); }
+.spd.est { color: #c47a10; }
 .unit { font-size: 18px; font-weight: 600; color: var(--muted); }
 
 /* 4つの値 */
@@ -80,19 +80,20 @@ button.small { padding: 5px 12px; font-size: 13px; border-radius: 10px; }
 
 /* グラフ */
 .ghead { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.gtitle { font-weight: 700; font-size: 15px; }
-.seg { display: flex; background: var(--soft); border-radius: 10px; padding: 3px; }
-.seg button { border: 0; background: none; border-radius: 8px; padding: 5px 14px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.gtitle { font-weight: 700; font-size: 15px; min-width: 0; }
+.seg { display: flex; flex-shrink: 0; background: var(--soft); border-radius: 10px; padding: 3px; }
+.seg button { white-space: nowrap; border: 0; background: none; border-radius: 8px; padding: 5px 14px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .seg button.on { background: var(--card); color: var(--fg); box-shadow: 0 1px 3px rgba(16, 24, 40, .12); }
 .range { display: flex; align-items: center; gap: 8px; margin: 12px 0 6px; }
 .range input { flex: 1; min-width: 0; accent-color: var(--accent); }
 .readout { font-size: 12px; line-height: 1.7; color: var(--fg2); min-height: 3.4em; background: var(--soft); border-radius: 10px; padding: 8px 10px; }
+.readout:empty { display: none; }
 canvas.chart { width: 100%; height: 170px; display: block; touch-action: pan-y; }
 canvas.map { width: 100%; height: 300px; display: block; border-radius: 10px; background: #fafbfc; }
 
 /* 表 */
 .tblwrap { overflow-x: auto; margin: 8px -4px; }
-.tbl { border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tbl { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tbl th { color: var(--muted); font-weight: 600; font-size: 11px; text-align: right; padding: 6px 8px; border-bottom: 1px solid var(--line); background: var(--soft); }
 .tbl th:first-child { border-radius: 8px 0 0 8px; } .tbl th:last-child { border-radius: 0 8px 8px 0; }
 .tbl td { text-align: right; padding: 8px; border-bottom: 1px solid var(--grid); }
@@ -119,7 +120,7 @@ h3:first-child { margin-top: 2px; }
 #nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 5; display: flex; background: rgba(255, 255, 255, .86);
   -webkit-backdrop-filter: saturate(180%) blur(16px); backdrop-filter: saturate(180%) blur(16px);
   border-top: 1px solid rgba(226, 230, 236, .8); padding: 4px 6px env(safe-area-inset-bottom); }
-#nav button { flex: 1; border: 0; background: none; border-radius: 12px; padding: 6px 0 8px; font-size: 10.5px; font-weight: 600; color: #8a93a2;
+#nav button { flex: 1; border: 0; background: none; border-radius: 12px; padding: 6px 0 8px; font-size: 10.5px; font-weight: 600; color: var(--muted);
   display: flex; flex-direction: column; align-items: center; gap: 3px; box-shadow: none; }
 #nav button svg.i { font-size: 22px; stroke-width: 1.8; }
 #nav button.on { color: var(--accent); }

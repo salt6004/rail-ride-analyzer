@@ -250,7 +250,7 @@ async function start() {
   requestWake();
   R.saveTimer = setInterval(saveNow, 60000);
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  $('#btnStart').innerHTML = '<svg class="i"><use href="#i-stop"/></svg>計測停止';
+  $('#btnStart').innerHTML = '<svg class="i" width="1em" height="1em" aria-hidden="true"><use href="#i-stop"/></svg>計測停止';
   $('#btnStart').classList.add('stop');
   $('#btnMark').disabled = false;
   $('#chipRec').classList.remove('hide');
@@ -285,7 +285,7 @@ async function stop() {
   R.wake = null;
   s.status = 'done';
   s.end = Date.now();
-  $('#btnStart').innerHTML = '<svg class="i"><use href="#i-play"/></svg>計測開始';
+  $('#btnStart').innerHTML = '<svg class="i" width="1em" height="1em" aria-hidden="true"><use href="#i-play"/></svg>計測開始';
   $('#btnStart').classList.remove('stop');
   $('#btnMark').disabled = true;
   $('#chipRec').classList.add('hide');
@@ -597,7 +597,7 @@ function drawMap() {
     const a = idx[q - 1], b = idx[q];
     if (P.t[b] - P.t[a] > 30) continue;
     const vv = Number.isFinite(P.v[b]) ? P.v[b] : 0;
-    ctx.strokeStyle = `hsl(${220 - 220 * Math.min(1, vv / vmax)},80%,55%)`;
+    ctx.strokeStyle = `hsl(${225 + 130 * Math.min(1, vv / vmax)},70%,45%)`;
     ctx.beginPath(); ctx.moveTo(X(P.lon[a]), Y(P.lat[a])); ctx.lineTo(X(P.lon[b]), Y(P.lat[b])); ctx.stroke();
   }
   const dot = (j, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(X(P.lon[j]), Y(P.lat[j]), 5, 0, Math.PI * 2); ctx.fill(); };
@@ -788,5 +788,5 @@ async function init() {
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
   $('#ver').textContent = 'v' + APP_VERSION;
 }
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 init();
