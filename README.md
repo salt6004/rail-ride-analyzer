@@ -2,7 +2,7 @@
 
 電車に乗りながら、スマホの GPS と動きのセンサーで **速度・前後加速度・横加速度・上下振動・曲線半径** を測り、あとでグラフや駅間ごとの成績で分析する Web アプリ（PWA）。iPhone（Safari）と Android（Chrome）の両方で動く。
 
-**開く URL：https://salt6004.github.io/rail-ride-analyzer/**
+**開く URL：https://salt6004.github.io/rail-ride-analyzer/**（スマホで `qr.png` を読み取っても開ける）
 
 ホーム画面に追加するとアプリのように使える（iPhone：共有ボタン →「ホーム画面に追加」／Android：メニュー →「ホーム画面に追加」）。一度開けばオフラインでも起動する。
 
